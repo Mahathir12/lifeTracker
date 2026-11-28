@@ -3,20 +3,29 @@
    Single-file, localStorage-backed, no server/database.
    ============================================================ */
 const STORE_KEY = "mahathir_tracker_v1";
-const todayISO = () => new Date().toISOString().slice(0,10);
+/* All dates are LOCAL calendar dates. Never use toISOString() to derive a
+   date string: it converts to UTC, which in UTC+6 (Dhaka) returns the
+   previous day for any local time before 06:00 and shifts every
+   add/subtract by one day. isoOfDate() formats from local parts instead. */
+const isoOfDate = (d) => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+const todayISO = () => isoOfDate(new Date());
+/* Parse a YYYY-MM-DD as LOCAL midnight (not UTC midnight). */
+const parseISO = (iso) => { const [y,m,dd] = iso.split("-").map(Number); return new Date(y, m-1, dd); };
+/* Shift a local date string by n days, safely. */
+const shiftISO = (iso, n) => { const d = parseISO(iso); d.setDate(d.getDate()+n); return isoOfDate(d); };
 const pad = n => String(n).padStart(2,"0");
 const isoOf = (y,m,d) => `${y}-${pad(m+1)}-${pad(d)}`;
-const fmtDate = iso => { const d = new Date(iso+"T00:00:00"); return d.toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short',year:'numeric'}); };
-const fmtShort = iso => { const d = new Date(iso+"T00:00:00"); return d.toLocaleDateString('en-GB',{day:'numeric',month:'short'}); };
+const fmtDate = iso => { const d = parseISO(iso); return d.toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short',year:'numeric'}); };
+const fmtShort = iso => { const d = parseISO(iso); return d.toLocaleDateString('en-GB',{day:'numeric',month:'short'}); };
 const dowIndexBD = iso => { // 0=Saturday ... 6=Friday (Bangladesh week)
-  const jsDow = new Date(iso+"T00:00:00").getDay(); // 0=Sun..6=Sat
+  const jsDow = parseISO(iso).getDay(); // 0=Sun..6=Sat
   return (jsDow + 1) % 7; // Sat(6)->0, Sun(0)->1, Mon(1)->2 ... Fri(5)->6
 };
 const BD_DOW_NAMES = ["Saturday","Sunday","Monday","Tuesday","Wednesday","Thursday","Friday"];
 
 function getWeekParity(iso){
   // ISO week number parity: "even" or "odd" — used to alternate biweekly labs
-  const d = new Date(iso+"T00:00:00");
+  const d = parseISO(iso);
   const target = new Date(d.valueOf());
   const dayNr = (d.getUTCDay()+6)%7;
   target.setUTCDate(target.getUTCDate()-dayNr+3);
@@ -49,7 +58,8 @@ function attendancePrediction(attended, total, target){
 }
 const uid = () => Math.random().toString(36).slice(2,10);
 
-const DATA_VERSION = 4;
+const DATA_VERSION = 5;
+const SESSION_STATUSES = ["Present","Absent","Cancelled"];
 const CT_DEFAULT_COUNT = 4;
 const CT_DEFAULT_OUT_OF = 20;
 const DEFAULT_TASK_CATEGORIES = ["Lab Report","Assignment","Daily Reading","Academic Study","Personal","Others"];
@@ -89,6 +99,9 @@ function defaultState(){
       papers: []    // {id,title,authors,year,journal,url,pdfUrl,area,status,findings,notes,rating,tags}
     },
     settings: { theme:"light", animations:true },
+    sessions: [],      // date-wise attendance: {id,date,subjectId,time,status,note,source}
+    ctSchedule: [],    // {id,subjectId,ctNo,date,syllabus,note}
+    syllabus: [],      // {id,subjectId,title,covered,note}
     taskCategories: DEFAULT_TASK_CATEGORIES.slice(),
     ctBestN: 3,
     trash: [], // {id, text, category, priority, description, notes, url, deadline, originalDate, deletedDate}
@@ -145,6 +158,9 @@ function migrateState(fromVersion){
   if(fromVersion < 4){
     migrateV3ToV4();
   }
+  if(fromVersion < 5){
+    migrateV4ToV5();
+  }
   STATE.dataVersion = DATA_VERSION;
 }
 function migrateV1ToV2(){
@@ -199,8 +215,34 @@ function migrateV3ToV4(){
     if(s2.type === "Theory") seedCtSlots(s2.id);
   });
 }
+function migrateV4ToV5(){
+  if(!STATE.sessions) STATE.sessions = [];
+  if(!STATE.ctSchedule) STATE.ctSchedule = [];
+  if(!STATE.syllabus) STATE.syllabus = [];
+  // Convert the old per-day attendance map into real date-wise session rows,
+  // so nothing logged under the old system is lost.
+  Object.keys(STATE.days||{}).forEach(date=>{
+    const att = STATE.days[date].attendance || {};
+    Object.entries(att).forEach(([key,status])=>{
+      const at = key.lastIndexOf("@");
+      const subjectId = at>=0 ? key.slice(0,at) : key;
+      const time = at>=0 ? key.slice(at+1) : "";
+      if(!STATE.sessions.some(x=>x.date===date && x.subjectId===subjectId && x.time===time)){
+        STATE.sessions.push({id:uid(), date, subjectId, time, status, note:"", source:"migrated"});
+      }
+    });
+  });
+  (STATE.courses||[]).forEach(c=>{
+    if(c.regularCheck===undefined) c.regularCheck = false;
+    if(!c.checkLog) c.checkLog = {};
+  });
+  (STATE.subjects||[]).forEach(s2=>{ if(s2.countsTowardStreak===undefined) s2.countsTowardStreak = false; });
+}
 function normalizeState(){
   if(!STATE.settings) STATE.settings = {theme:"light", animations:true};
+  if(!STATE.sessions) STATE.sessions = [];
+  if(!STATE.ctSchedule) STATE.ctSchedule = [];
+  if(!STATE.syllabus) STATE.syllabus = [];
   if(!STATE.settings.theme) STATE.settings.theme = "light";
   (STATE.subjects||[]).forEach(s=>{
     if(!s.type) s.type = "Theory";
@@ -218,7 +260,12 @@ function normalizeState(){
   if(!STATE.courses) STATE.courses = [];
   if(!STATE.research) STATE.research = {projects:[], papers:[]};
   (STATE.funds||[]).forEach(f=>{ if(typeof f.startingBalance !== "number") f.startingBalance = 0; });
-  (STATE.courses||[]).forEach(c=>{ if(!c.modules) c.modules = []; if(c.manualProgress===undefined) c.manualProgress = null; });
+  (STATE.courses||[]).forEach(c=>{
+    if(!c.modules) c.modules = [];
+    if(c.manualProgress===undefined) c.manualProgress = null;
+    if(c.regularCheck===undefined) c.regularCheck = false;
+    if(!c.checkLog) c.checkLog = {};
+  });
   ["papers","cse","eee"].forEach(k=>{
     (STATE.dev[k]||[]).forEach(it=>{ if(!it.subtasks) it.subtasks = []; });
   });
@@ -477,6 +524,7 @@ const NAV = [
     {id:"trash", label:"Trash", ic:"🗑"},
     {id:"attendance", label:"Attendance", ic:"▣"},
     {id:"ct", label:"CT Marks", ic:"📝"},
+    {id:"syllabus", label:"Syllabus & CT Dates", ic:"📚"},
     {id:"journal", label:"Journal", ic:"✎"},
   ]},
   {group:"Academic & Growth", items:[
@@ -550,7 +598,7 @@ function renderSidebar(){
 
 const PAGE_TITLES = {
   dashboard:"Dashboard", calendar:"Calendar", prayers:"Prayers", habits:"Habits",
-  tasks:"Tasks", trash:"Trash", attendance:"Attendance", ct:"CT Marks", journal:"Journal", expenses:"Expenses & Funds",
+  tasks:"Tasks", trash:"Trash", attendance:"Attendance", ct:"CT Marks", syllabus:"Syllabus & CT Dates", journal:"Journal", expenses:"Expenses & Funds",
   finance:"Money In & Overview", people:"People & Money",
   reading:"Reading", routine:"Class Routine", dev:"Development Progress",
   courses:"Courses", research:"Research Hub", review:"Weekly / Monthly Review", reminders:"Reminder Center",
@@ -559,7 +607,11 @@ const PAGE_TITLES = {
 
 function render(){
   renderSidebar();
-  document.getElementById("topActions").innerHTML = `<button class="btn sm" onclick="openSearch()" title="Search">⌕ Search</button>`;
+  document.getElementById("topActions").innerHTML =
+    `<span id="offlineChip" class="badge warn" style="display:none;">offline</span>
+     <button id="installBtn" class="btn sm" style="display:${DEFERRED_INSTALL?'inline-flex':'none'};" onclick="promptInstall()" title="Install app">⇩ Install</button>
+     <button class="btn sm" onclick="openSearch()" title="Search">⌕ Search</button>`;
+  updateOnlineStatus();
   const view = document.getElementById("view");
   const title = document.getElementById("pageTitle");
   switch(ROUTE.page){
@@ -572,6 +624,7 @@ function render(){
     case "trash": title.textContent="Trash"; view.innerHTML = renderTrashPage(); break;
     case "attendance": title.textContent="Attendance"; view.innerHTML = renderAttendancePage(); break;
     case "ct": title.textContent="CT Marks"; view.innerHTML = renderCtPage(); break;
+    case "syllabus": title.textContent="Syllabus & CT Dates"; view.innerHTML = renderSyllabusPage(); break;
     case "journal": title.textContent="Journal"; view.innerHTML = renderJournalPage(); break;
     case "expenses": title.textContent="Expenses & Funds"; view.innerHTML = renderExpensesPage(); afterRenderExpenses(); break;
     case "finance": title.textContent="Money In & Overview"; view.innerHTML = renderFinancePage(); break;
@@ -642,7 +695,7 @@ function renderCalendar(){
       if(dayObj.tasks && dayObj.tasks.length) kinds.push('<i class="k-task" title="tasks"></i>');
       if(dayObj.concept && dayObj.concept.topic) kinds.push('<i class="k-study" title="concept / study"></i>');
       if(dayObj.journal && dayObj.journal.trim()) kinds.push('<i class="k-read" title="journal"></i>');
-      if(dayObj.attendance && Object.keys(dayObj.attendance).length) kinds.push('<i class="k-att" title="attendance"></i>');
+      if(sessionsOn(iso).length) kinds.push('<i class="k-att" title="attendance"></i>');
       if(dayObj.tasks && dayObj.tasks.some(t=>!t.done && (t.deadline===iso))) kinds.push('<i class="k-due" title="deadline"></i>');
     }
     if(STATE.ctMarks.some(c=>c.date===iso && c.marks!==null)) kinds.push('<i class="k-ct" title="CT"></i>');
@@ -704,9 +757,9 @@ function renderDay(iso){
   if(!iso) iso = todayISO();
   const day = getDay(iso);
   const dowName = BD_DOW_NAMES[dowIndexBD(iso)];
-  const prev = new Date(iso+"T00:00:00"); prev.setDate(prev.getDate()-1);
-  const next = new Date(iso+"T00:00:00"); next.setDate(next.getDate()+1);
-  const prevIso = prev.toISOString().slice(0,10), nextIso = next.toISOString().slice(0,10);
+  const prev = parseISO(iso); prev.setDate(prev.getDate()-1);
+  const next = parseISO(iso); next.setDate(next.getDate()+1);
+  const prevIso = isoOfDate(prev), nextIso = isoOfDate(next);
 
   const arcNodes = PRAYERS.map(p=>{
     const on = !!day.prayers[p.name];
@@ -726,31 +779,19 @@ function renderDay(iso){
     </div>`;
   }).join("") || `<div class="empty">No habits yet. Add some on the Habits page.</div>`;
 
-  const dowIdx = dowIndexBD(iso);
-  const scheduled = (STATE.routine[dowIdx]||[]);
-  const attendanceHtml = scheduled.length ? scheduled.map(cls=>{
-    const subj = STATE.subjects.find(s=>s.id===cls.subjectId);
-    const status = day.attendance[cls.subjectId+"@"+cls.time] || "";
-    const occurs = subj ? labOccursOnDate(subj, iso) : true;
-    if(!occurs){
-      return `<div class="list-item">
-        <div style="flex:1;">
-          <div style="font-weight:600;color:var(--ink-soft);">${subj?escapeHtml(subj.name):'(unknown subject)'}</div>
-          <div class="muted" style="font-size:11.5px;">${escapeHtml(cls.time||'')} · not held this week (biweekly lab)</div>
-        </div>
-        <span class="badge neutral">Off week</span>
-      </div>`;
-    }
+  const daySessions = sessionsOn(iso).sort((a,b)=>(a.time||"").localeCompare(b.time||""));
+  const attendanceHtml = daySessions.length ? daySessions.map(sess=>{
+    const subj = STATE.subjects.find(s=>s.id===sess.subjectId);
     return `<div class="list-item">
-      <div style="flex:1;">
-        <div style="font-weight:600;">${subj?escapeHtml(subj.name):'(unknown subject)'}</div>
-        <div class="muted" style="font-size:11.5px;">${escapeHtml(cls.time||'')}${subj?' · '+subjectFrequencyLabel(subj):''}</div>
+      <div style="flex:1;min-width:0;">
+        <div style="font-weight:600;">${subj?escapeHtml(subj.name):'(removed subject)'}</div>
+        <div class="muted" style="font-size:11.5px;">${escapeHtml(sess.time||'—')}</div>
       </div>
-      <div class="row" style="gap:6px;">
-        ${["Present","Absent","Cancelled"].map(s=>`<button class="btn sm ${status===s?'primary':''}" onclick="setAttendance('${iso}','${cls.subjectId}','${cls.time}','${s}')">${s}</button>`).join("")}
+      <div class="row" style="gap:5px;">
+        ${SESSION_STATUSES.map(x=>`<button class="btn sm ${sess.status===x?(x==='Present'?'primary':x==='Absent'?'danger-fill':'neutral-fill'):''}" onclick="setSessionStatus('${sess.id}','${x}')">${x}</button>`).join("")}
       </div>
     </div>`;
-  }).join("") : `<div class="empty">No classes scheduled for ${dowName}. Set up your <a href="#routine" onclick="navigate('routine')" style="color:var(--accent-red);font-weight:600;">Class Routine</a>.</div>`;
+  }).join("") : `<div class="empty">No classes recorded for ${dowName}.<br><button class="btn sm primary" style="margin-top:8px;" onclick="ATT_WEEK=weekStartOf('${iso}');ATT_TAB='week';navigate('attendance')">Set up this week →</button></div>`;
 
   const tasksHtml = day.tasks.map(t=>`
     <div class="list-item" style="align-items:flex-start;flex-wrap:wrap;">
@@ -967,8 +1008,8 @@ function findTaskLocation(iso, tid){
   return idx>=0 ? {day:d, idx} : null;
 }
 function moveTaskToTomorrow(iso, tid){
-  const t = new Date(iso+"T00:00:00"); t.setDate(t.getDate()+1);
-  moveTaskToDate(iso, tid, t.toISOString().slice(0,10));
+  const t = parseISO(iso); t.setDate(t.getDate()+1);
+  moveTaskToDate(iso, tid, isoOfDate(t));
 }
 function moveTaskToChosenDate(iso, tid){
   const input = document.getElementById(`moveDate-${tid}`);
@@ -1035,19 +1076,14 @@ function saveJournal(iso){
   saveState();
   const btn = event.target; const old = btn.textContent; btn.textContent="Saved ✓"; setTimeout(()=>btn.textContent=old,1200);
 }
-function setAttendance(iso, subjectId, time, status){
-  const d = getDay(iso);
-  d.attendance[subjectId+"@"+time] = status;
-  saveState(); render();
-}
 /* ============================================================
    PRAYERS PAGE — month grid + stats
    ============================================================ */
 function habitStreakText(hid){
   let streak = 0;
-  let d = new Date(todayISO()+"T00:00:00");
+  let d = parseISO(todayISO());
   while(true){
-    const iso = d.toISOString().slice(0,10);
+    const iso = isoOfDate(d);
     const day = STATE.days[iso];
     if(day && day.habits[hid]){ streak++; d.setDate(d.getDate()-1); }
     else break;
@@ -1065,8 +1101,8 @@ function monthDaysISO(y,m){
 }
 function streakForBoolSeries(getBool){
   // getBool(iso)-> true/false ; counts consecutive true days ending today, and longest streak this month (not used deeply)
-  let streak = 0, d = new Date(todayISO()+"T00:00:00");
-  while(getBool(d.toISOString().slice(0,10))){ streak++; d.setDate(d.getDate()-1); }
+  let streak = 0, d = parseISO(todayISO());
+  while(getBool(isoOfDate(d))){ streak++; d.setDate(d.getDate()-1); }
   return streak;
 }
 
@@ -1094,7 +1130,7 @@ function renderPrayersPage(){
   </div>
   <div class="grid grid-4" style="margin-bottom:18px;">
     <div class="kpi" style="background:var(--success-soft);"><div class="label" style="color:var(--success);">Overall</div><div class="value" style="color:var(--success);">${Math.round(totalDone/totalPossible*100)}%</div><div class="sub">${totalDone}/${totalPossible} prayers</div></div>
-    <div class="kpi" style="background:var(--warn-soft);"><div class="label" style="color:#8A6A1E;">Perfect Days</div><div class="value" style="color:#8A6A1E;">${perfectDays}</div><div class="sub">all 5 prayers</div></div>
+    <div class="kpi" style="background:var(--warn-soft);"><div class="label" style="color:var(--warn-ink);">Perfect Days</div><div class="value" style="color:var(--warn-ink);">${perfectDays}</div><div class="sub">all 5 prayers</div></div>
     <div class="kpi" style="background:var(--accent-red-soft);"><div class="label" style="color:var(--accent-red);">Current Streak</div><div class="value" style="color:var(--accent-red);">${curStreak}d</div><div class="sub">consecutive perfect days</div></div>
     <div class="kpi" style="background:var(--paper);"><div class="label">Days Tracked</div><div class="value">${isos.length}</div><div class="sub">this month</div></div>
   </div>
@@ -1187,7 +1223,7 @@ function renderTasksPage(){
     <div class="grid grid-3" style="flex:1;">
       <div class="kpi" style="background:var(--paper);"><div class="label">Total Tasks</div><div class="value">${allTasks.length}</div></div>
       <div class="kpi" style="background:var(--success-soft);"><div class="label" style="color:var(--success);">Completed</div><div class="value" style="color:var(--success);">${done.length}</div></div>
-      <div class="kpi" style="background:var(--warn-soft);"><div class="label" style="color:#8A6A1E;">Pending</div><div class="value" style="color:#8A6A1E;">${pending.length}</div></div>
+      <div class="kpi" style="background:var(--warn-soft);"><div class="label" style="color:var(--warn-ink);">Pending</div><div class="value" style="color:var(--warn-ink);">${pending.length}</div></div>
     </div>
   </div>
   <div class="section-title">Pending, by category</div>
@@ -1227,17 +1263,106 @@ function renderTrashPage(){
 /* ============================================================
    ATTENDANCE — daily log + manual summary (two counting modes)
    ============================================================ */
-function subjectAttendanceStats(s){
-  let present=0, absent=0, cancelled=0;
-  Object.values(STATE.days).forEach(day=>{
-    Object.entries(day.attendance||{}).forEach(([key,status])=>{
-      if(key.startsWith(s.id+"@")){
-        if(status==="Present") present++;
-        else if(status==="Absent") absent++;
-        else if(status==="Cancelled") cancelled++;
-      }
+/* ============================================================
+   DATE-WISE ATTENDANCE SESSIONS
+   A session is one concrete class on one concrete date. Sessions
+   come from the routine (generated per week, with biweekly labs
+   toggled on/off for that week) or are added ad-hoc when the
+   routine changes. Attendance % is computed from sessions only.
+   ============================================================ */
+function sessionsOn(date){
+  return STATE.sessions.filter(s=>s.date===date);
+}
+function sessionsForSubject(subjectId){
+  return STATE.sessions.filter(s=>s.subjectId===subjectId);
+}
+function findSession(date, subjectId, time){
+  return STATE.sessions.find(s=>s.date===date && s.subjectId===subjectId && s.time===time);
+}
+function addSession(date, subjectId, time, status){
+  const existing = findSession(date, subjectId, time);
+  if(existing){ existing.status = status || existing.status; return existing; }
+  const s = {id:uid(), date, subjectId, time:time||"", status:status||"", note:"", source:"manual"};
+  STATE.sessions.push(s);
+  return s;
+}
+function setSessionStatus(sessionId, status){
+  const s = STATE.sessions.find(x=>x.id===sessionId); if(!s) return;
+  s.status = (s.status === status) ? "" : status;   // click again to clear
+  saveState(); render();
+}
+function deleteSession(sessionId){
+  STATE.sessions = STATE.sessions.filter(s=>s.id!==sessionId);
+  saveState(); render();
+}
+
+/* Monday-free week helper: the Saturday that starts the week containing `date` */
+function weekStartOf(date){
+  const d = parseISO(date);
+  d.setDate(d.getDate() - dowIndexBD(date));
+  return isoOfDate(d);
+}
+function weekDates(startIso){
+  const out=[]; const d=parseISO(startIso);
+  for(let i=0;i<7;i++){ out.push(isoOfDate(d)); d.setDate(d.getDate()+1); }
+  return out;
+}
+
+/* Which routine slots *could* run in a given week, flagged with whether a
+   session already exists. Biweekly labs are offered but never forced —
+   you decide per week with one click. */
+function weekPlan(startIso){
+  const dates = weekDates(startIso);
+  const rows = [];
+  dates.forEach((date, idx)=>{
+    (STATE.routine[idx]||[]).forEach(cls=>{
+      const subj = STATE.subjects.find(s=>s.id===cls.subjectId);
+      if(!subj) return;
+      const biweekly = subj.type==="Lab" && Number(subj.credit) < 1.5;
+      rows.push({
+        date, dow: BD_DOW_NAMES[idx], time: cls.time||"", subject: subj,
+        biweekly,
+        suggested: biweekly ? labOccursOnDate(subj, date) : true,
+        session: findSession(date, cls.subjectId, cls.time||"")
+      });
     });
   });
+  return rows;
+}
+function generateWeek(startIso, opts){
+  opts = opts || {};
+  const rows = weekPlan(startIso);
+  let created = 0;
+  rows.forEach(r=>{
+    if(r.session) return;
+    if(r.biweekly && !opts.includeAllLabs && !r.suggested) return;
+    addSession(r.date, r.subject.id, r.time, "");
+    created++;
+  });
+  saveState(); render();
+  return created;
+}
+function clearWeekSessions(startIso){
+  const dates = weekDates(startIso);
+  // only remove sessions that were never marked — never destroy real records
+  const before = STATE.sessions.length;
+  STATE.sessions = STATE.sessions.filter(s=> !(dates.includes(s.date) && !s.status) );
+  saveState(); render();
+  return before - STATE.sessions.length;
+}
+
+/* Attendance figures now come from sessions. A manual summary, when set,
+   is ADDED to or REPLACES the session-derived numbers exactly as before. */
+function subjectAttendanceStats(s){
+  const mine = sessionsForSubject(s.id);
+  let present=0, absent=0, cancelled=0;
+  mine.forEach(x=>{
+    if(x.status==="Present") present++;
+    else if(x.status==="Absent") absent++;
+    else if(x.status==="Cancelled") cancelled++;
+  });
+  const unmarked = mine.filter(x=>!x.status).length;
+
   const m = s.manualAttendance;
   let source="log", effAttended=present, effAbsent=absent, effCancelled=cancelled;
   let effHeld = present + absent;
@@ -1247,18 +1372,14 @@ function subjectAttendanceStats(s){
     const mode = m.countingMode || "total";
     effCancelled = Number(m.cancelled)||0;
     if(mode === "held"){
-      // "total" field means classes actually HELD (cancelled already excluded)
       effHeld = Number(m.total);
       effAttended = Number(m.attended)||0;
-      effAbsent = Math.max(0, effHeld - effAttended);
     } else {
-      // "total" field means ALL scheduled classes, so subtract cancelled
       effHeld = Math.max(0, Number(m.total) - effCancelled);
       effAttended = Number(m.attended)||0;
-      effAbsent = Math.max(0, effHeld - effAttended);
     }
+    effAbsent = Math.max(0, effHeld - effAttended);
     if(m.addToLog){
-      // combine manual summary WITH the daily log instead of overriding it
       effHeld += present + absent;
       effAttended += present;
       effAbsent += absent;
@@ -1268,13 +1389,134 @@ function subjectAttendanceStats(s){
   }
   const pct = effHeld ? (effAttended/effHeld*100) : null;
   const pred = effHeld ? attendancePrediction(effAttended, effHeld) : null;
-  return {present, absent, cancelled, effAttended, effAbsent, effCancelled, effHeld, pct, source, pred, m};
+  return {present, absent, cancelled, unmarked, effAttended, effAbsent, effCancelled, effHeld, pct, source, pred, m};
 }
 
+/* ============================================================
+   ATTENDANCE PAGE — week setup + per-subject summary
+   ============================================================ */
+let ATT_WEEK = null;              // week start iso
+let ATT_TAB = "week";             // "week" | "summary"
 let MANUAL_ATT_OPEN = null;
-function renderAttendancePage(){
-  const stats = STATE.subjects.map(s=>({s, ...subjectAttendanceStats(s)}));
 
+function renderAttendancePage(){
+  if(!ATT_WEEK) ATT_WEEK = weekStartOf(todayISO());
+  return ATT_TAB === "week" ? renderAttendanceWeek() : renderAttendanceSummary();
+}
+function attTabs(){
+  return `<div class="pill-tabs" style="margin-bottom:16px;">
+    <button class="pill-tab ${ATT_TAB==='week'?'active':''}" onclick="ATT_TAB='week';render()">🗓 Week Setup &amp; Marking</button>
+    <button class="pill-tab ${ATT_TAB==='summary'?'active':''}" onclick="ATT_TAB='summary';render()">📊 Subject Summary</button>
+  </div>`;
+}
+function shiftAttWeek(n){
+  const d = parseISO(ATT_WEEK);
+  d.setDate(d.getDate() + n*7);
+  ATT_WEEK = isoOfDate(d);
+  render();
+}
+function renderAttendanceWeek(){
+  const start = ATT_WEEK;
+  const dates = weekDates(start);
+  const rows = weekPlan(start);
+  const parity = getWeekParity(start);
+  const pending = rows.filter(r=>!r.session).length;
+
+  const byDate = {};
+  dates.forEach(d=> byDate[d] = []);
+  rows.forEach(r=> byDate[r.date].push(r));
+  // ad-hoc sessions that aren't in the routine at all (routine changed)
+  STATE.sessions.filter(s=>dates.includes(s.date)).forEach(s=>{
+    const inRoutine = rows.some(r=>r.session && r.session.id===s.id);
+    if(!inRoutine){
+      const subj = STATE.subjects.find(x=>x.id===s.subjectId);
+      byDate[s.date].push({date:s.date, dow:BD_DOW_NAMES[dowIndexBD(s.date)], time:s.time,
+                           subject:subj||{id:s.subjectId,name:"(removed subject)",type:"Theory"},
+                           biweekly:false, suggested:true, session:s, adhoc:true});
+    }
+  });
+
+  const dayCards = dates.map(date=>{
+    const list = byDate[date].sort((a,b)=>(a.time||"").localeCompare(b.time||""));
+    const isToday = date===todayISO();
+    const items = list.map(r=>{
+      const sess = r.session;
+      const st = sess ? sess.status : "";
+      const statusBtns = SESSION_STATUSES.map(x=>{
+        const cls = st===x ? (x==="Present"?"btn sm primary":x==="Absent"?"btn sm danger-fill":"btn sm neutral-fill") : "btn sm";
+        return `<button class="${cls}" onclick="${sess?`setSessionStatus('${sess.id}','${x}')`:`addAndMark('${date}','${r.subject.id}','${r.time}','${x}')`}">${x[0]}</button>`;
+      }).join("");
+      return `<div class="sess-row ${st?('sess-'+st.toLowerCase()):''}">
+        <div style="flex:1;min-width:0;">
+          <div class="sess-name">${escapeHtml(r.subject.name)}${r.adhoc?' <span class="badge neutral" style="font-size:9px;">extra</span>':''}</div>
+          <div class="sess-meta">${escapeHtml(r.time||'—')}${r.biweekly?' · biweekly lab':''}</div>
+        </div>
+        <div class="row" style="gap:3px;flex-wrap:nowrap;">
+          ${sess ? statusBtns : `<button class="btn sm" onclick="addAndMark('${date}','${r.subject.id}','${r.time}','')">+ Hold</button>`}
+          ${sess ? `<button class="icon-btn" onclick="deleteSession('${sess.id}')" title="Remove this class">✕</button>` : ''}
+        </div>
+      </div>`;
+    }).join("") || `<div class="muted" style="font-size:12px;padding:6px 0;">No classes</div>`;
+    return `<div class="card card-pad ${isToday?'day-today':''}">
+      <div class="between" style="margin-bottom:8px;">
+        <div>
+          <div style="font-weight:700;font-size:13px;">${BD_DOW_NAMES[dowIndexBD(date)]}</div>
+          <div class="muted" style="font-size:11px;">${fmtShort(date)}</div>
+        </div>
+        ${isToday?'<span class="badge ok">today</span>':''}
+      </div>
+      ${items}
+      <button class="btn sm ghost" style="width:100%;margin-top:8px;" onclick="openAdhoc('${date}')">+ Add class</button>
+      ${ADHOC_OPEN===date?adhocForm(date):''}
+    </div>`;
+  }).join("");
+
+  return `
+  ${attTabs()}
+  <div class="between" style="margin-bottom:14px;">
+    <div class="row">
+      <button class="btn sm" onclick="shiftAttWeek(-1)">← Prev week</button>
+      <div style="font-weight:700;min-width:170px;text-align:center;">${fmtShort(dates[0])} — ${fmtShort(dates[6])}</div>
+      <button class="btn sm" onclick="shiftAttWeek(1)">Next week →</button>
+      <button class="btn sm" onclick="ATT_WEEK=weekStartOf(todayISO());render()">This week</button>
+      <span class="badge neutral">${parity} week</span>
+    </div>
+    <div class="row">
+      <button class="btn sm primary" onclick="generateWeek('${start}')">⚡ Generate from routine${pending?` (${pending})`:''}</button>
+      <button class="btn sm" onclick="generateWeek('${start}',{includeAllLabs:true})" title="Include every biweekly lab too">+ incl. all labs</button>
+      <button class="btn sm" onclick="if(confirm('Remove unmarked classes from this week? Marked ones are kept.'))clearWeekSessions('${start}')">Clear unmarked</button>
+    </div>
+  </div>
+  <p class="muted" style="margin:0 0 14px;font-size:12.5px;">
+    Each class is a real dated entry. <b>Generate from routine</b> fills the week and automatically includes the 0.75-credit labs only on their week — if that's wrong this week, add or remove one with a single click. P = Present, A = Absent, C = Cancelled; click the same button again to unmark.
+  </p>
+  <div class="routine-grid">${dayCards}</div>`;
+}
+let ADHOC_OPEN = null;
+function openAdhoc(date){ ADHOC_OPEN = ADHOC_OPEN===date ? null : date; render(); }
+function adhocForm(date){
+  const opts = STATE.subjects.map(s=>`<option value="${s.id}">${escapeHtml(s.name)}</option>`).join("");
+  return `<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
+    <select id="adhocSubj-${date}" style="margin-bottom:6px;font-size:12px;">${opts||'<option value="">Add a subject first</option>'}</select>
+    <input type="text" id="adhocTime-${date}" placeholder="e.g. 10:00-11:00" style="margin-bottom:6px;font-size:12px;">
+    <button class="btn sm primary" style="width:100%;" onclick="addAdhoc('${date}')">Add to ${fmtShort(date)}</button>
+  </div>`;
+}
+function addAdhoc(date){
+  const subjectId = document.getElementById(`adhocSubj-${date}`).value;
+  const time = document.getElementById(`adhocTime-${date}`).value.trim();
+  if(!subjectId) return;
+  addSession(date, subjectId, time, "");
+  ADHOC_OPEN = null;
+  saveState(); render();
+}
+function addAndMark(date, subjectId, time, status){
+  addSession(date, subjectId, time, status);
+  saveState(); render();
+}
+
+function renderAttendanceSummary(){
+  const stats = STATE.subjects.map(s=>({s, ...subjectAttendanceStats(s)}));
   const rows = stats.map(st=>`
     <tr>
       <td style="font-weight:700;">${escapeHtml(st.s.name)}<div class="muted" style="font-size:11px;">${escapeHtml(st.s.code||'')}</div></td>
@@ -1283,68 +1525,58 @@ function renderAttendancePage(){
       <td class="mono">${st.effAbsent}</td>
       <td class="mono">${st.effCancelled}</td>
       <td class="mono">${st.effHeld}${st.source!=='log'?` <span class="badge neutral" style="font-size:9px;">${st.source==='manual+log'?'man+log':'manual'}</span>`:''}</td>
-      <td>${st.pct===null ? '<span class="muted">—</span>' : `<b style="color:${st.pct>=75?'var(--success)':'var(--danger)'};">${st.pct.toFixed(2)}%</b>`}</td>
+      <td>${st.pct===null?'<span class="muted">—</span>':`<b style="color:${st.pct>=75?'var(--success)':'var(--danger)'};">${st.pct.toFixed(2)}%</b>`}</td>
       <td>${st.pct===null?'':(st.pct>=75?'<span class="badge ok">Safe</span>':'<span class="badge bad">Below 75%</span>')}</td>
-      <td style="font-size:11.5px;">${st.pred ? (st.pct>=75 ? `can miss <b>${st.pred.canMiss}</b>` : `need <b>${st.pred.needToAttend}</b> in a row`) : '—'}</td>
+      <td style="font-size:11.5px;">${st.pred?(st.pct>=75?`can miss <b>${st.pred.canMiss}</b>`:`need <b>${st.pred.needToAttend}</b> in a row`):'—'}</td>
+      <td>${st.unmarked?`<span class="badge warn">${st.unmarked} unmarked</span>`:''}</td>
       <td><button class="btn sm" onclick="toggleManualAttendance('${st.s.id}')">${st.m?'Edit':'+ Manual'}</button></td>
       <td><button class="icon-btn" onclick="deleteSubject('${st.s.id}')">✕</button></td>
     </tr>
-    ${MANUAL_ATT_OPEN===st.s.id ? `<tr><td colspan="11" style="background:var(--paper);">
+    ${MANUAL_ATT_OPEN===st.s.id?`<tr><td colspan="12" style="background:var(--paper);">
       <div style="padding:10px 0;">
         <div class="row" style="flex-wrap:wrap;margin-bottom:10px;">
-          <div style="min-width:230px;">
-            <label class="field-label">What does "Total classes" mean?</label>
+          <div style="min-width:230px;"><label class="field-label">"Total classes" means</label>
             <select id="manMode-${st.s.id}" style="width:100%;">
-              <option value="total" ${(st.m?.countingMode||'total')==='total'?'selected':''}>All scheduled classes (cancelled will be subtracted)</option>
-              <option value="held" ${st.m?.countingMode==='held'?'selected':''}>Only classes actually held (cancelled already excluded)</option>
-            </select>
-          </div>
-          <div style="min-width:220px;">
-            <label class="field-label">Combine with daily log?</label>
+              <option value="total" ${(st.m&&st.m.countingMode)==='held'?'':'selected'}>All scheduled (cancelled subtracted)</option>
+              <option value="held" ${(st.m&&st.m.countingMode)==='held'?'selected':''}>Only classes actually held</option>
+            </select></div>
+          <div style="min-width:220px;"><label class="field-label">Combine with dated sessions?</label>
             <select id="manAdd-${st.s.id}" style="width:100%;">
-              <option value="no" ${!st.m?.addToLog?'selected':''}>Override the daily log (use only these numbers)</option>
-              <option value="yes" ${st.m?.addToLog?'selected':''}>Add to the daily log (sum both together)</option>
-            </select>
-          </div>
+              <option value="no" ${st.m&&st.m.addToLog?'':'selected'}>Override them</option>
+              <option value="yes" ${st.m&&st.m.addToLog?'selected':''}>Add to them</option>
+            </select></div>
         </div>
         <div class="row" style="flex-wrap:wrap;">
-          <div><label class="field-label">Up to date</label><input type="date" id="manUpTo-${st.s.id}" value="${st.m?.upToDate||''}" style="width:150px;"></div>
-          <div><label class="field-label">Total classes</label><input type="number" id="manTotal-${st.s.id}" value="${st.m?st.m.total:''}" style="width:110px;"></div>
-          <div><label class="field-label">Attended</label><input type="number" id="manAttended-${st.s.id}" value="${st.m?st.m.attended:''}" style="width:110px;"></div>
-          <div><label class="field-label">Cancelled</label><input type="number" id="manCancelled-${st.s.id}" value="${st.m?st.m.cancelled:''}" style="width:110px;"></div>
+          <div><label class="field-label">Up to date</label><input type="date" id="manUpTo-${st.s.id}" value="${(st.m&&st.m.upToDate)||''}" style="width:150px;"></div>
+          <div><label class="field-label">Total</label><input type="number" id="manTotal-${st.s.id}" value="${st.m?st.m.total:''}" style="width:100px;"></div>
+          <div><label class="field-label">Attended</label><input type="number" id="manAttended-${st.s.id}" value="${st.m?st.m.attended:''}" style="width:100px;"></div>
+          <div><label class="field-label">Cancelled</label><input type="number" id="manCancelled-${st.s.id}" value="${st.m?st.m.cancelled:''}" style="width:100px;"></div>
           <div style="align-self:flex-end;" class="row">
             <button class="btn primary sm" onclick="saveManualAttendance('${st.s.id}')">Save</button>
             ${st.m?`<button class="btn sm danger" onclick="clearManualAttendance('${st.s.id}')">Clear</button>`:''}
           </div>
         </div>
-        <div class="muted" style="font-size:11px;margin-top:8px;">
-          Daily log so far for this subject: ${st.present} present · ${st.absent} absent · ${st.cancelled} cancelled.
-          Attendance % = attended ÷ (held classes), where cancelled classes never count against you.
-        </div>
-      </div>
-    </td></tr>`:''}`).join("") || "";
+        <div class="muted" style="font-size:11px;margin-top:8px;">Dated sessions so far: ${st.present} present · ${st.absent} absent · ${st.cancelled} cancelled.</div>
+      </div></td></tr>`:''}`).join("") || "";
 
   return `
+  ${attTabs()}
   <div class="between" style="margin-bottom:16px;">
-    <p class="muted" style="max-width:470px;">Mark attendance day by day, or enter a manual summary per subject — you choose whether the manual numbers <b>override</b> the daily log or <b>add to</b> it. Lab frequency follows credit: ≥1.5 cr = weekly, lower = alternate weeks.</p>
-    <div class="row" style="flex-wrap:wrap;max-width:480px;">
+    <p class="muted" style="max-width:460px;">Percentages come from your dated sessions. A manual summary can override or add to them per subject.</p>
+    <div class="row" style="flex-wrap:wrap;max-width:500px;">
       <input type="text" id="newSubjName" placeholder="Subject name" style="width:150px;">
       <input type="text" id="newSubjCode" placeholder="Code" style="width:80px;">
-      <select id="newSubjType" style="width:90px;" onchange="document.getElementById('newSubjLabWeek').style.display = this.value==='Lab' ? 'inline-block':'none'">
-        <option>Theory</option><option>Lab</option>
-      </select>
+      <select id="newSubjType" style="width:90px;"><option>Theory</option><option>Lab</option></select>
       <input type="number" id="newSubjCredit" placeholder="Credit" step="0.25" style="width:70px;" value="3">
-      <select id="newSubjLabWeek" style="width:100px;display:none;">
-        <option value="even">Even weeks</option><option value="odd">Odd weeks</option>
-      </select>
+      <select id="newSubjLabWeek" style="width:110px;"><option value="even">Even weeks</option><option value="odd">Odd weeks</option></select>
       <button class="btn primary sm" onclick="addSubject()">+ Add</button>
     </div>
   </div>
   <div class="card card-pad" style="overflow-x:auto;">
-    ${STATE.subjects.length ? `<table style="min-width:860px;"><thead><tr><th>Subject</th><th>Type</th><th>Present</th><th>Absent</th><th>Cancelled</th><th>Held</th><th>%</th><th>Status</th><th>Prediction</th><th></th><th></th></tr></thead><tbody>${rows}</tbody></table>` : `<div class="empty"><div class="big">▣</div>No subjects yet — add one above, then set its weekly slot in Class Routine.</div>`}
+    ${STATE.subjects.length?`<table style="min-width:900px;"><thead><tr><th>Subject</th><th>Type</th><th>Present</th><th>Absent</th><th>Cancelled</th><th>Held</th><th>%</th><th>Status</th><th>Prediction</th><th></th><th></th><th></th></tr></thead><tbody>${rows}</tbody></table>`:`<div class="empty"><div class="big">▣</div>No subjects yet.</div>`}
   </div>`;
 }
-function toggleManualAttendance(subjectId){ MANUAL_ATT_OPEN = MANUAL_ATT_OPEN===subjectId ? null : subjectId; render(); }
+function toggleManualAttendance(id){ MANUAL_ATT_OPEN = MANUAL_ATT_OPEN===id?null:id; render(); }
 function saveManualAttendance(subjectId){
   const s = STATE.subjects.find(x=>x.id===subjectId); if(!s) return;
   s.manualAttendance = {
@@ -1355,32 +1587,35 @@ function saveManualAttendance(subjectId){
     countingMode: document.getElementById(`manMode-${subjectId}`).value,
     addToLog: document.getElementById(`manAdd-${subjectId}`).value === "yes"
   };
-  MANUAL_ATT_OPEN = null;
-  saveState(); render();
+  MANUAL_ATT_OPEN = null; saveState(); render();
 }
 function clearManualAttendance(subjectId){
   const s = STATE.subjects.find(x=>x.id===subjectId); if(!s) return;
-  s.manualAttendance = null;
-  MANUAL_ATT_OPEN = null;
-  saveState(); render();
+  s.manualAttendance = null; MANUAL_ATT_OPEN = null; saveState(); render();
 }
 function addSubject(){
   const name = document.getElementById("newSubjName").value.trim();
-  const code = document.getElementById("newSubjCode").value.trim();
-  const type = document.getElementById("newSubjType").value;
-  const credit = parseFloat(document.getElementById("newSubjCredit").value) || 0;
-  const labWeek = document.getElementById("newSubjLabWeek").value;
   if(!name) return;
+  const type = document.getElementById("newSubjType").value;
   const id = uid();
-  STATE.subjects.push({id, name, code, type, credit, labWeek, manualAttendance:null});
-  // Theory subjects automatically get 4 blank CT slots; labs get none (labs have no CTs).
+  STATE.subjects.push({
+    id, name,
+    code: document.getElementById("newSubjCode").value.trim(),
+    type,
+    credit: parseFloat(document.getElementById("newSubjCredit").value)||0,
+    labWeek: document.getElementById("newSubjLabWeek").value,
+    manualAttendance:null, countsTowardStreak:false
+  });
   if(type === "Theory") seedCtSlots(id);
   saveState(); render();
 }
 function deleteSubject(id){
-  if(!confirm("Remove this subject? Its routine slots and logged attendance stay in data but won't display.")) return;
+  if(!confirm("Remove this subject? Its dated sessions, CT marks and syllabus rows go with it.")) return;
   STATE.subjects = STATE.subjects.filter(s=>s.id!==id);
   STATE.ctMarks = STATE.ctMarks.filter(c=>c.subjectId!==id);
+  STATE.sessions = STATE.sessions.filter(s=>s.subjectId!==id);
+  STATE.ctSchedule = STATE.ctSchedule.filter(c=>c.subjectId!==id);
+  STATE.syllabus = STATE.syllabus.filter(x=>x.subjectId!==id);
   saveState(); render();
 }
 
@@ -1556,8 +1791,8 @@ function renderExpensesPage(){
   return `
   <div class="grid grid-4" style="margin-bottom:18px;">
     <div class="kpi" style="background:var(--success-soft);"><div class="label" style="color:var(--success);">Available</div><div class="value" style="color:var(--success);">৳${available.toLocaleString()}</div></div>
-    <div class="kpi" style="background:#E3F2FD;"><div class="label" style="color:#1565C0;">Received</div><div class="value" style="color:#1565C0;">৳${totalReceived.toLocaleString()}</div></div>
-    <div class="kpi" style="background:#F3E5F5;"><div class="label" style="color:#8E24AA;">Spent</div><div class="value" style="color:#8E24AA;">৳${totalSpent.toLocaleString()}</div></div>
+    <div class="kpi" style="background:var(--kpi-blue-bg);"><div class="label" style="color:var(--kpi-blue);">Received</div><div class="value" style="color:var(--kpi-blue);">৳${totalReceived.toLocaleString()}</div></div>
+    <div class="kpi" style="background:var(--kpi-purple-bg);"><div class="label" style="color:var(--kpi-purple);">Spent</div><div class="value" style="color:var(--kpi-purple);">৳${totalSpent.toLocaleString()}</div></div>
     <div class="kpi" style="background:${netChange>=0?'var(--success-soft)':'var(--danger-soft)'};"><div class="label" style="color:${netChange>=0?'var(--success)':'var(--danger)'};">Net Change</div><div class="value" style="color:${netChange>=0?'var(--success)':'var(--danger)'};">${netChange>=0?'+':''}৳${netChange.toLocaleString()}</div></div>
   </div>
   <div class="grid grid-2">
@@ -1653,7 +1888,7 @@ function renderFinancePage(){
   return `
   <div class="grid grid-4" style="margin-bottom:18px;">
     <div class="kpi" style="background:var(--success-soft);"><div class="label" style="color:var(--success);">Money Available</div><div class="value" style="color:var(--success);">৳${available.toLocaleString()}</div></div>
-    <div class="kpi" style="background:#E3F2FD;"><div class="label" style="color:#1565C0;">Received (all time)</div><div class="value" style="color:#1565C0;">৳${totalReceived.toLocaleString()}</div></div>
+    <div class="kpi" style="background:var(--kpi-blue-bg);"><div class="label" style="color:var(--kpi-blue);">Received (all time)</div><div class="value" style="color:var(--kpi-blue);">৳${totalReceived.toLocaleString()}</div></div>
     <div class="kpi" style="background:var(--paper);"><div class="label">This Month Spent</div><div class="value">৳${monthSpent.toLocaleString()}</div></div>
     <div class="kpi" style="background:var(--paper);"><div class="label">Today's Spend</div><div class="value">৳${todaySpent.toLocaleString()}</div></div>
   </div>
@@ -1795,7 +2030,7 @@ function renderReadingPage(){
     return `<tr>
       <td style="font-weight:700;">${escapeHtml(b.title)}<div class="muted" style="font-size:11px;">${b.type}</div></td>
       <td><input type="number" value="${b.pagesRead}" style="width:70px;" onchange="updateReading('${b.id}','pagesRead',this.value)"> / <input type="number" value="${b.totalPages}" style="width:70px;" onchange="updateReading('${b.id}','totalPages',this.value)"></td>
-      <td style="width:140px;"><div class="progress-track"><div class="progress-fill" style="width:${pct}%;background:var(--isha);"></div></div><span class="mono" style="font-size:11px;">${pct}%</span></td>
+      <td style="width:140px;"><div class="progress-track"><div class="progress-fill" style="width:${pct}%;background:var(--kpi-read);"></div></div><span class="mono" style="font-size:11px;">${pct}%</span></td>
       <td><select onchange="updateReading('${b.id}','status',this.value)">
         ${["Not Started","In Progress","Completed","On Hold"].map(s=>`<option ${s===b.status?'selected':''}>${s}</option>`).join("")}
       </select></td>
@@ -2006,8 +2241,16 @@ function renderCoursesPage(){
         </div>
       </div>
       <div class="progress-track" style="margin:10px 0;"><div class="progress-fill" style="width:${pct}%;"></div></div>
-      <div class="row" style="justify-content:space-between;">
-        <button class="btn sm" onclick="toggleCourseOpen('${c.id}')">${open?'Hide modules':'Show modules'}</button>
+      <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
+        <div class="row" style="gap:6px;">
+          <button class="btn sm" onclick="toggleCourseOpen('${c.id}')">${open?'Hide modules':'Show modules'}</button>
+          <button class="btn sm ${c.regularCheck?'primary':''}" onclick="toggleCourseRegular('${c.id}')" title="Track whether you study this course every day">
+            ${c.regularCheck?'✓ Daily tracking on':'Track daily'}
+          </button>
+          ${c.regularCheck?`<button class="btn sm ${(c.checkLog&&c.checkLog[todayISO()])?'primary':''}" onclick="toggleCourseCheck('${c.id}','${todayISO()}')">
+            ${(c.checkLog&&c.checkLog[todayISO()])?'Studied today ✓':'Mark today'}
+          </button><span class="badge neutral">🔥 ${streakOf(iso=>!!(c.checkLog&&c.checkLog[iso]))}d</span>`:''}
+        </div>
         <button class="icon-btn" onclick="deleteCourse('${c.id}')">✕ Remove course</button>
       </div>
       ${open ? `<div style="margin-top:12px;">
@@ -2033,6 +2276,12 @@ function renderCoursesPage(){
     </div>
   </div>
   ${cards}`;
+}
+function toggleCourseRegular(id){
+  const c = STATE.courses.find(x=>x.id===id); if(!c) return;
+  c.regularCheck = !c.regularCheck;
+  if(!c.checkLog) c.checkLog = {};
+  saveState(); render();
 }
 function toggleCourseOpen(id){ COURSE_OPEN = COURSE_OPEN===id ? null : id; render(); }
 function addCourse(){
@@ -2108,7 +2357,12 @@ function renderResearchPage(){
           <input type="text" placeholder="GitHub link" value="${escapeHtml(p.githubUrl||'')}" onchange="updateResearchItem('projects','${p.id}','githubUrl',this.value)">
           <input type="text" placeholder="Dataset link" value="${escapeHtml(p.datasetUrl||'')}" onchange="updateResearchItem('projects','${p.id}','datasetUrl',this.value)">
         </div>
-        <div class="row" style="margin-top:8px;justify-content:space-between;">
+        <div class="row" style="margin-top:8px;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+          <div class="row" style="gap:6px;">
+            <button class="btn sm ${p.trackDaily?'primary':''}" onclick="toggleResearchDaily('${p.id}')">${p.trackDaily?'✓ Daily tracking on':'Track daily'}</button>
+            ${p.trackDaily?`<button class="btn sm ${(p.touchLog&&p.touchLog[todayISO()])?'primary':''}" onclick="toggleResearchTouch('${p.id}','${todayISO()}')">${(p.touchLog&&p.touchLog[todayISO()])?'Worked today ✓':'Mark today'}</button>
+            <span class="badge neutral">🔥 ${streakOf(iso=>!!(p.touchLog&&p.touchLog[iso]))}d</span>`:''}
+          </div>
           <div class="muted" style="font-size:11px;">${[p.notesUrl&&`<a href="${escapeHtml(p.notesUrl)}" target="_blank" rel="noopener">Notes↗</a>`, p.githubUrl&&`<a href="${escapeHtml(p.githubUrl)}" target="_blank" rel="noopener">GitHub↗</a>`, p.datasetUrl&&`<a href="${escapeHtml(p.datasetUrl)}" target="_blank" rel="noopener">Dataset↗</a>`].filter(Boolean).join(" · ")}</div>
           <button class="icon-btn" onclick="deleteResearchItem('projects','${p.id}')">✕</button>
         </div>
@@ -2146,6 +2400,12 @@ function renderResearchPage(){
   ${body}
   <button class="btn primary" onclick="addResearchItem()">+ Add ${labels[RESEARCH_TAB]}</button>
   `;
+}
+function toggleResearchDaily(id){
+  const p = STATE.research.projects.find(x=>x.id===id); if(!p) return;
+  p.trackDaily = !p.trackDaily;
+  if(!p.touchLog) p.touchLog = {};
+  saveState(); render();
 }
 function addResearchItem(){
   if(RESEARCH_TAB==="projects"){
@@ -2207,10 +2467,10 @@ function deleteSubtask(itemId, subId){
 let dashTrendChart=null, dashWeekChart=null, dashDevChart=null;
 function last30Days(){
   const arr = [];
-  let d = new Date(todayISO()+"T00:00:00");
+  let d = parseISO(todayISO());
   for(let i=29;i>=0;i--){
     const dd = new Date(d); dd.setDate(d.getDate()-i);
-    arr.push(dd.toISOString().slice(0,10));
+    arr.push(isoOfDate(dd));
   }
   return arr;
 }
@@ -2247,9 +2507,9 @@ function renderDashboard(){
   const cards = [
     {label:"Habits (30d)", value: habitPossible? Math.round(habitDone/habitPossible*100)+"%" : "—", bg:"var(--paper)", color:"var(--accent-red)"},
     {label:"Prayers (30d)", value: prayerPossible? Math.round(prayerDone/prayerPossible*100)+"%":"—", bg:"var(--success-soft)", color:"var(--success)"},
-    {label:"Tasks Done", value: taskTotal? Math.round(taskDone/taskTotal*100)+"%":"—", bg:"var(--warn-soft)", color:"#8A6A1E"},
-    {label:"Spent (30d)", value:"৳"+spent.toLocaleString(), bg:"#F3E5F5", color:"#8E24AA"},
-    {label:"Reading Avg", value:readingAvg+"%", bg:"var(--paper)", color:"var(--isha)"},
+    {label:"Tasks Done", value: taskTotal? Math.round(taskDone/taskTotal*100)+"%":"—", bg:"var(--warn-soft)", color:"var(--warn-ink)"},
+    {label:"Spent (30d)", value:"৳"+spent.toLocaleString(), bg:"var(--kpi-purple-bg)", color:"var(--kpi-purple)"},
+    {label:"Reading Avg", value:readingAvg+"%", bg:"var(--paper)", color:"var(--kpi-read)"},
     {label:"Dev Progress", value:devOverall+"%", bg:"var(--paper)", color:"#5C6BC0"},
     {label:`CT Avg (Best ${STATE.ctBestN})`, value: ctOverallAvg===null?"—":`${ctOverallAvg.toFixed(1)}/${ctOverallOutOf}`, bg:"var(--paper)", color:"var(--maghrib)"},
     {label:"Unfinished Tasks", value: String(unfinishedTasks), bg: unfinishedTasks>0 ? "var(--danger-soft)" : "var(--success-soft)", color: unfinishedTasks>0 ? "var(--danger)" : "var(--success)"},
@@ -2257,6 +2517,15 @@ function renderDashboard(){
   const kpis = cards.map(c=>`<div class="kpi" style="background:${c.bg};"><div class="label" style="color:${c.color};">${c.label}</div><div class="value" style="color:${c.color};">${c.value}</div></div>`).join("");
   const todayComp = dailyCompletion(todayISO());
   const dl = collectDeadlines();
+  const nextCts = upcomingCts(14);
+  const ctBanner = nextCts.length ? `<div style="margin-bottom:16px;">` + nextCts.slice(0,3).map(c=>`
+      <div class="sev ${c.daysLeft<=2?'sev-red':c.daysLeft<=5?'sev-orange':'sev-yellow'}" style="cursor:pointer;" onclick="navigate('syllabus')">
+        <span style="font-size:16px;">📝</span>
+        <div style="flex:1;">
+          <b>${escapeHtml(c.subject.name)} — CT ${c.ctNo} ${ctCountdownLabel(c.daysLeft)}</b>
+          <div class="muted" style="font-size:11.5px;">${fmtDate(c.date)}${c.syllabus?` · ${escapeHtml(c.syllabus)}`:''}${(()=>{const cv=syllabusCoverage(c.subjectId);return cv?` · syllabus ${cv.pct}% covered`:'';})()}</div>
+        </div>
+      </div>`).join("") + `</div>` : "";
 
   // top habits this month
   const {y,m} = PAGE_MONTH;
@@ -2269,13 +2538,8 @@ function renderDashboard(){
     <div class="list-item"><div style="flex:1;">${escapeHtml(h.name)}</div><div class="progress-track" style="width:100px;"><div class="progress-fill" style="width:${h.pct}%;"></div></div><b style="width:40px;text-align:right;">${h.pct}%</b></div>`).join("") || `<div class="empty">No habits tracked yet.</div>`;
 
   const attRows = STATE.subjects.map(s=>{
-    let present=0, absent=0;
-    Object.values(STATE.days).forEach(day=>{
-      Object.entries(day.attendance).forEach(([k,v])=>{ if(k.startsWith(s.id+"@")){ if(v==="Present") present++; if(v==="Absent") absent++; } });
-    });
-    const held = present+absent;
-    const pct = held? Math.round(present/held*100): null;
-    return {name:s.name, pct};
+    const st = subjectAttendanceStats(s);
+    return {name:s.name, pct: st.pct===null?null:Math.round(st.pct)};
   });
 
   return `
@@ -2294,9 +2558,11 @@ function renderDashboard(){
     </div>
   </div>
 
+  ${ctBanner}
+  ${streakStrip()}
   <div class="grid grid-4" style="margin-bottom:18px;">
     <div class="kpi" style="background:var(--danger-soft);cursor:pointer;" onclick="navigate('reminders')"><div class="label" style="color:var(--danger);">🔴 Overdue</div><div class="value" style="color:var(--danger);">${dl.overdue.length}</div></div>
-    <div class="kpi" style="background:var(--warn-soft);cursor:pointer;" onclick="navigate('reminders')"><div class="label" style="color:var(--warn);">🟠 Due Today</div><div class="value" style="color:var(--warn);">${dl.today.length}</div></div>
+    <div class="kpi" style="background:var(--warn-soft);cursor:pointer;" onclick="navigate('reminders')"><div class="label" style="color:var(--warn-ink);">🟠 Due Today</div><div class="value" style="color:var(--warn-ink);">${dl.today.length}</div></div>
     <div class="kpi" style="background:var(--accent-soft);cursor:pointer;" onclick="navigate('reminders')"><div class="label" style="color:var(--accent);">🟡 Due Tomorrow</div><div class="value" style="color:var(--accent);">${dl.tomorrow.length}</div></div>
     <div class="kpi" style="background:var(--paper);cursor:pointer;" onclick="navigate('reminders')"><div class="label">📅 This Week</div><div class="value">${dl.week.length}</div></div>
   </div>
@@ -2626,7 +2892,7 @@ function runQuickAdd(i){
    DEADLINE INTELLIGENCE
    ============================================================ */
 function daysBetween(a, b){
-  return Math.round((new Date(b+"T00:00:00") - new Date(a+"T00:00:00")) / 86400000);
+  return Math.round((parseISO(b) - parseISO(a)) / 86400000);
 }
 function collectDeadlines(){
   const T = todayISO();
@@ -2746,7 +3012,7 @@ function renderRemindersPage(){
   return `
   <div class="grid grid-3" style="margin-bottom:18px;">
     <div class="kpi" style="background:var(--danger-soft);"><div class="label" style="color:var(--danger);">🔴 Critical</div><div class="value" style="color:var(--danger);">${counts.red||0}</div></div>
-    <div class="kpi" style="background:var(--warn-soft);"><div class="label" style="color:var(--warn);">🟠 Soon</div><div class="value" style="color:var(--warn);">${counts.orange||0}</div></div>
+    <div class="kpi" style="background:var(--warn-soft);"><div class="label" style="color:var(--warn-ink);">🟠 Soon</div><div class="value" style="color:var(--warn-ink);">${counts.orange||0}</div></div>
     <div class="kpi" style="background:var(--accent-soft);"><div class="label" style="color:var(--accent);">🟡 Watch</div><div class="value" style="color:var(--accent);">${counts.yellow||0}</div></div>
   </div>
   <div class="card card-pad">
@@ -2761,9 +3027,9 @@ function renderRemindersPage(){
    ============================================================ */
 function isoRange(startIso, days){
   const out = [];
-  const d = new Date(startIso+"T00:00:00");
+  const d = parseISO(startIso);
   for(let i=0;i<days;i++){
-    out.push(d.toISOString().slice(0,10));
+    out.push(isoOfDate(d));
     d.setDate(d.getDate()+1);
   }
   return out;
@@ -2818,9 +3084,9 @@ function renderReviewPage(){
 
   // week starts Saturday (Bangladesh)
   const todayDow = dowIndexBD(T);
-  const weekStart = new Date(T+"T00:00:00");
+  const weekStart = parseISO(T);
   weekStart.setDate(weekStart.getDate() - todayDow);
-  const weekIsos = isoRange(weekStart.toISOString().slice(0,10), 7);
+  const weekIsos = isoRange(isoOfDate(weekStart), 7);
 
   const monthStart = T.slice(0,8)+"01";
   const dim = daysInMonth(Number(T.slice(0,4)), Number(T.slice(5,7))-1);
@@ -2830,7 +3096,7 @@ function renderReviewPage(){
   const st = periodStats(isos);
   const rangeLabel = isWeek
     ? `${fmtShort(weekIsos[0])} — ${fmtShort(weekIsos[6])}`
-    : new Date(T+"T00:00:00").toLocaleDateString('en-GB',{month:'long', year:'numeric'});
+    : parseISO(T).toLocaleDateString('en-GB',{month:'long', year:'numeric'});
 
   // academic aggregate
   const courseAvg = STATE.courses.length ? Math.round(STATE.courses.reduce((a,c)=>a+courseProgress(c),0)/STATE.courses.length) : null;
@@ -2936,16 +3202,278 @@ function renderReviewPage(){
 }
 
 /* ============================================================
+   SYLLABUS + CT SCHEDULE
+   ============================================================ */
+function syllabusFor(subjectId){ return STATE.syllabus.filter(x=>x.subjectId===subjectId); }
+function syllabusCoverage(subjectId){
+  const rows = syllabusFor(subjectId);
+  if(!rows.length) return null;
+  const done = rows.filter(r=>r.covered).length;
+  return {done, total:rows.length, pct: Math.round(done/rows.length*100)};
+}
+function upcomingCts(limitDays){
+  const T = todayISO();
+  return STATE.ctSchedule
+    .filter(c=>c.date)
+    .map(c=>({...c, daysLeft: daysBetween(T, c.date), subject: STATE.subjects.find(s=>s.id===c.subjectId)}))
+    .filter(c=>c.subject && c.daysLeft >= 0 && (limitDays===undefined || c.daysLeft <= limitDays))
+    .sort((a,b)=>a.daysLeft-b.daysLeft);
+}
+function ctCountdownLabel(d){
+  if(d === 0) return "TODAY";
+  if(d === 1) return "tomorrow";
+  return `in ${d} days`;
+}
+
+let SYL_SUBJECT = null;
+function renderSyllabusPage(){
+  const theory = STATE.subjects;
+  if(!theory.length) return `<div class="card card-pad"><div class="empty"><div class="big">📚</div>Add a subject on the Attendance page first.</div></div>`;
+  if(!SYL_SUBJECT || !theory.some(s=>s.id===SYL_SUBJECT)) SYL_SUBJECT = theory[0].id;
+  const subj = theory.find(s=>s.id===SYL_SUBJECT);
+  const rows = syllabusFor(SYL_SUBJECT);
+  const cov = syllabusCoverage(SYL_SUBJECT);
+  const scheduled = STATE.ctSchedule.filter(c=>c.subjectId===SYL_SUBJECT).sort((a,b)=>a.ctNo-b.ctNo);
+
+  const upcoming = upcomingCts();
+  const nextBanner = upcoming.length ? `
+    <div class="sev ${upcoming[0].daysLeft<=2?'sev-red':upcoming[0].daysLeft<=5?'sev-orange':'sev-yellow'}" style="margin-bottom:16px;">
+      <span style="font-size:17px;">📝</span>
+      <div style="flex:1;">
+        <b>${escapeHtml(upcoming[0].subject.name)} — CT ${upcoming[0].ctNo} ${ctCountdownLabel(upcoming[0].daysLeft)}</b>
+        <div class="muted" style="font-size:12px;">${fmtDate(upcoming[0].date)}${upcoming[0].syllabus?` · ${escapeHtml(upcoming[0].syllabus)}`:''}</div>
+      </div>
+    </div>` : "";
+
+  const subjTabs = theory.map(s=>{
+    const c = syllabusCoverage(s.id);
+    return `<button class="pill-tab ${SYL_SUBJECT===s.id?'active':''}" onclick="SYL_SUBJECT='${s.id}';render()">${escapeHtml(s.name)}${c?` <span class="muted">${c.pct}%</span>`:''}</button>`;
+  }).join("");
+
+  const topicRows = rows.map(r=>`
+    <div class="list-item">
+      <div class="checkbox ${r.covered?'checked':''}" onclick="toggleSyllabus('${r.id}')">${r.covered?'✓':''}</div>
+      <div style="flex:1;${r.covered?'color:var(--ink-soft);':''}">${escapeHtml(r.title)}</div>
+      <button class="icon-btn" onclick="deleteSyllabus('${r.id}')">✕</button>
+    </div>`).join("") || `<div class="empty">No topics yet — add them below, or paste a list.</div>`;
+
+  const ctRows = scheduled.map(c=>{
+    const d = c.date ? daysBetween(todayISO(), c.date) : null;
+    const badge = c.date ? (d < 0 ? `<span class="badge neutral">done</span>`
+      : `<span class="badge ${d<=2?'bad':d<=5?'warn':'ok'}">${ctCountdownLabel(d)}</span>`) : "";
+    return `<div class="list-item" style="flex-wrap:wrap;">
+      <div style="min-width:52px;font-weight:700;">CT ${c.ctNo}</div>
+      <input type="date" value="${c.date||''}" style="width:150px;" onchange="setCtSchedule('${c.id}','date',this.value)">
+      <input type="text" value="${escapeHtml(c.syllabus||'')}" placeholder="Syllabus for this CT" style="flex:1;min-width:160px;" onchange="setCtSchedule('${c.id}','syllabus',this.value)">
+      ${badge}
+      <button class="icon-btn" onclick="deleteCtSchedule('${c.id}')">✕</button>
+    </div>`;
+  }).join("") || `<div class="muted" style="font-size:12.5px;padding:6px 0;">No CT dates set for this subject.</div>`;
+
+  const nextNo = scheduled.length ? Math.max(...scheduled.map(c=>c.ctNo))+1 : 1;
+
+  return `
+  ${nextBanner}
+  <div class="pill-tabs" style="margin-bottom:16px;flex-wrap:wrap;">${subjTabs}</div>
+
+  <div class="grid grid-2">
+    <div class="card card-pad">
+      <div class="between" style="margin-bottom:10px;">
+        <div class="section-title" style="margin:0;">📚 Syllabus — ${escapeHtml(subj.name)}</div>
+        ${cov?`<div style="text-align:right;"><div class="hud-marks">${cov.pct}%</div><div class="muted" style="font-size:10.5px;">${cov.done}/${cov.total} topics</div></div>`:''}
+      </div>
+      ${cov?`<div class="progress-track" style="margin-bottom:12px;"><div class="progress-fill" style="width:${cov.pct}%;"></div></div>`:''}
+      ${topicRows}
+      <div class="divider"></div>
+      <input type="text" id="newTopic" placeholder="Add one topic…" style="margin-bottom:8px;" onkeydown="if(event.key==='Enter')addSyllabus()">
+      <button class="btn sm primary" onclick="addSyllabus()">+ Add topic</button>
+      <div style="margin-top:12px;">
+        <label class="field-label">Or paste a whole list (one topic per line)</label>
+        <textarea id="bulkTopics" placeholder="Fourier Series&#10;Fourier Transform&#10;Laplace Transform" style="min-height:70px;"></textarea>
+        <button class="btn sm" style="margin-top:6px;" onclick="addSyllabusBulk()">+ Add all lines</button>
+      </div>
+    </div>
+
+    <div class="card card-pad">
+      <div class="section-title">🗓 CT Schedule — ${escapeHtml(subj.name)}</div>
+      <p class="muted" style="margin:0 0 10px;font-size:12.5px;">Set the date for each CT. The dashboard counts down to the nearest one automatically.</p>
+      ${ctRows}
+      <button class="btn sm primary" style="margin-top:10px;" onclick="addCtSchedule('${SYL_SUBJECT}',${nextNo})">+ Add CT ${nextNo} date</button>
+    </div>
+  </div>
+
+  <div class="card card-pad" style="margin-top:16px;">
+    <div class="section-title">All upcoming CTs</div>
+    ${upcoming.length ? upcoming.map(c=>`
+      <div class="list-item">
+        <span class="badge ${c.daysLeft<=2?'bad':c.daysLeft<=5?'warn':'ok'}">${ctCountdownLabel(c.daysLeft)}</span>
+        <div style="flex:1;"><b>${escapeHtml(c.subject.name)}</b> — CT ${c.ctNo}
+          ${c.syllabus?`<div class="muted" style="font-size:11.5px;">${escapeHtml(c.syllabus)}</div>`:''}
+        </div>
+        <span class="muted" style="font-size:12px;">${fmtShort(c.date)}</span>
+      </div>`).join("") : `<div class="empty">No CT dates scheduled yet.</div>`}
+  </div>`;
+}
+function addSyllabus(){
+  const el = document.getElementById("newTopic");
+  const title = el.value.trim(); if(!title) return;
+  STATE.syllabus.push({id:uid(), subjectId:SYL_SUBJECT, title, covered:false, note:""});
+  saveState(); render();
+}
+function addSyllabusBulk(){
+  const el = document.getElementById("bulkTopics");
+  const lines = el.value.split("\n").map(x=>x.trim()).filter(Boolean);
+  if(!lines.length) return;
+  lines.forEach(title=> STATE.syllabus.push({id:uid(), subjectId:SYL_SUBJECT, title, covered:false, note:""}));
+  saveState(); render();
+}
+function toggleSyllabus(id){
+  const r = STATE.syllabus.find(x=>x.id===id); if(!r) return;
+  r.covered = !r.covered; saveState(); render();
+}
+function deleteSyllabus(id){
+  STATE.syllabus = STATE.syllabus.filter(x=>x.id!==id); saveState(); render();
+}
+function addCtSchedule(subjectId, ctNo){
+  STATE.ctSchedule.push({id:uid(), subjectId, ctNo, date:"", syllabus:"", note:""});
+  saveState(); render();
+}
+function setCtSchedule(id, field, value){
+  const c = STATE.ctSchedule.find(x=>x.id===id); if(!c) return;
+  c[field] = value; saveState(); render();
+}
+function deleteCtSchedule(id){
+  STATE.ctSchedule = STATE.ctSchedule.filter(x=>x.id!==id); saveState(); render();
+}
+
+/* ============================================================
+   STREAKS — salat (5/day) and single-action trackers
+   ============================================================ */
+function streakOf(testFn, fromIso){
+  // counts back from `fromIso` (default today) while testFn(date) is true
+  let n = 0;
+  const d = parseISO(fromIso||todayISO());
+  while(true){
+    const iso = isoOfDate(d);
+    if(testFn(iso)){ n++; d.setDate(d.getDate()-1); } else break;
+    if(n > 3650) break;
+  }
+  return n;
+}
+function bestStreakOf(testFn, days){
+  days = days || 400;
+  let best = 0, run = 0;
+  const d = parseISO(todayISO());
+  d.setDate(d.getDate() - days);
+  for(let i=0;i<=days;i++){
+    const iso = isoOfDate(d);
+    if(testFn(iso)){ run++; if(run>best) best = run; } else run = 0;
+    d.setDate(d.getDate()+1);
+  }
+  return best;
+}
+function allSalatDone(iso){
+  const day = STATE.days[iso];
+  return !!day && PRAYERS.every(p=>day.prayers[p.name]);
+}
+function trackedStreaks(){
+  const out = [];
+  // Salat — all five must be done for the day to count
+  out.push({
+    key:"salat", icon:"☾", label:"Salat (all 5)",
+    current: streakOf(allSalatDone),
+    best: bestStreakOf(allSalatDone),
+    todayDone: allSalatDone(todayISO()),
+    detail: (()=>{ const d=STATE.days[todayISO()]; const n=d?PRAYERS.filter(p=>d.prayers[p.name]).length:0; return `${n}/5 today`; })()
+  });
+  // Habits — each is a single action per day
+  STATE.habitsList.forEach(h=>{
+    const test = iso => !!(STATE.days[iso] && STATE.days[iso].habits[h.id]);
+    out.push({key:"habit:"+h.id, icon:"✓", label:h.name, current:streakOf(test), best:bestStreakOf(test),
+              todayDone:test(todayISO()), detail:test(todayISO())?"done today":"not yet today"});
+  });
+  // Journal / concept — single actions
+  const jTest = iso => !!(STATE.days[iso] && STATE.days[iso].journal && STATE.days[iso].journal.trim());
+  out.push({key:"journal", icon:"✎", label:"Journal entry", current:streakOf(jTest), best:bestStreakOf(jTest),
+            todayDone:jTest(todayISO()), detail:jTest(todayISO())?"written":"not yet"});
+  const cTest = iso => !!(STATE.days[iso] && STATE.days[iso].concept && STATE.days[iso].concept.topic);
+  out.push({key:"concept", icon:"◈", label:"Daily concept", current:streakOf(cTest), best:bestStreakOf(cTest),
+            todayDone:cTest(todayISO()), detail:cTest(todayISO())?"set":"not yet"});
+  // Courses opted into regular checking
+  STATE.courses.filter(c=>c.regularCheck).forEach(c=>{
+    const test = iso => !!(c.checkLog && c.checkLog[iso]);
+    out.push({key:"course:"+c.id, icon:"🎓", label:`Course: ${c.name}`, current:streakOf(test), best:bestStreakOf(test),
+              todayDone:test(todayISO()), detail:test(todayISO())?"studied today":"not yet today",
+              toggle:`toggleCourseCheck('${c.id}','${todayISO()}')`});
+  });
+  // Research projects — "touched today"
+  STATE.research.projects.forEach(p=>{
+    if(!p.trackDaily) return;
+    const test = iso => !!(p.touchLog && p.touchLog[iso]);
+    out.push({key:"res:"+p.id, icon:"🔬", label:`Research: ${p.title}`, current:streakOf(test), best:bestStreakOf(test),
+              todayDone:test(todayISO()), detail:test(todayISO())?"worked today":"not yet today",
+              toggle:`toggleResearchTouch('${p.id}','${todayISO()}')`});
+  });
+  return out;
+}
+function toggleCourseCheck(courseId, iso){
+  const c = STATE.courses.find(x=>x.id===courseId); if(!c) return;
+  if(!c.checkLog) c.checkLog = {};
+  if(c.checkLog[iso]) delete c.checkLog[iso]; else c.checkLog[iso] = true;
+  saveState(); render();
+}
+function toggleResearchTouch(projectId, iso){
+  const p = STATE.research.projects.find(x=>x.id===projectId); if(!p) return;
+  if(!p.touchLog) p.touchLog = {};
+  if(p.touchLog[iso]) delete p.touchLog[iso]; else p.touchLog[iso] = true;
+  p.lastUpdated = todayISO();
+  saveState(); render();
+}
+function streakStrip(){
+  const items = trackedStreaks();
+  if(!items.length) return "";
+  return `<div class="streak-strip">
+    ${items.map(s=>`
+      <div class="streak-chip ${s.todayDone?'on':''}" ${s.toggle?`onclick="${s.toggle}" style="cursor:pointer;"`:''} title="${escapeHtml(s.label)} · best ${s.best}d">
+        <div class="streak-ic">${s.icon}</div>
+        <div style="min-width:0;">
+          <div class="streak-num">${s.current}<span>d</span></div>
+          <div class="streak-lbl">${escapeHtml(s.label)}</div>
+          <div class="streak-sub">${escapeHtml(s.detail)}</div>
+        </div>
+      </div>`).join("")}
+  </div>`;
+}
+
+/* ============================================================
    THEME
    ============================================================ */
 function applyTheme(){
   const theme = (STATE.settings && STATE.settings.theme) || "light";
   document.documentElement.setAttribute("data-theme", theme);
+  // Chart.js draws labels/grids with its own defaults, which are invisible
+  // on a dark background — re-point them at the live theme tokens.
+  if(typeof Chart !== "undefined"){
+    const cs = getComputedStyle(document.documentElement);
+    const ink = cs.getPropertyValue("--ink").trim() || "#222";
+    const grid = theme === "dark" ? "rgba(255,255,255,0.10)" : "rgba(0,0,0,0.08)";
+    Chart.defaults.color = ink;
+    Chart.defaults.borderColor = grid;
+    if(Chart.defaults.scale && Chart.defaults.scale.grid) Chart.defaults.scale.grid.color = grid;
+    Chart.defaults.font = Chart.defaults.font || {};
+    Chart.defaults.font.family = "Inter, sans-serif";
+  }
 }
 function setTheme(t){
   if(!STATE.settings) STATE.settings = {};
   STATE.settings.theme = t;
   applyTheme();
+  // destroy cached chart instances so they rebuild with the new theme colors
+  [["dashTrendChart"],["dashDevChart"],["expensesChart"]].forEach(([n])=>{
+    try{ if(window[n] && window[n].destroy){ window[n].destroy(); window[n]=null; } }catch(e){}
+  });
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if(meta) meta.setAttribute("content", t==="dark" ? "#0E0F12" : "#C81E2C");
   saveState();
   render();
 }
@@ -2974,20 +3502,11 @@ function dailyCompletion(iso){
   }
 
   // Attendance — classes marked today vs scheduled today
-  const dowIdx = dowIndexBD(iso);
-  const scheduled = (STATE.routine[dowIdx]||[]).filter(cls=>{
-    const subj = STATE.subjects.find(s=>s.id===cls.subjectId);
-    return subj ? labOccursOnDate(subj, iso) : true;
-  });
-  if(scheduled.length){
-    let attended=0, counted=0;
-    scheduled.forEach(cls=>{
-      const st = day ? day.attendance[cls.subjectId+"@"+cls.time] : null;
-      if(st==="Cancelled") return;
-      counted++;
-      if(st==="Present") attended++;
-    });
-    if(counted) parts.push({key:"Attendance", done:attended, total:counted, pct:attended/counted*100, raw:`${attended}/${counted}`});
+  const todaySessions = sessionsOn(iso).filter(x=>x.status!=="Cancelled");
+  if(todaySessions.length){
+    const attended = todaySessions.filter(x=>x.status==="Present").length;
+    parts.push({key:"Attendance", done:attended, total:todaySessions.length,
+                pct:attended/todaySessions.length*100, raw:`${attended}/${todaySessions.length}`});
   }
 
   // Concept — set or not
@@ -3037,6 +3556,54 @@ function speedometerSvg(pct, size, label){
   </div>`;
 }
 
+/* ============================================================
+   PWA — install prompt, update banner, offline indicator
+   ============================================================ */
+let DEFERRED_INSTALL = null;
+window.addEventListener("beforeinstallprompt", (e)=>{
+  e.preventDefault();
+  DEFERRED_INSTALL = e;
+  const b = document.getElementById("installBtn");
+  if(b) b.style.display = "inline-flex";
+});
+function promptInstall(){
+  if(!DEFERRED_INSTALL){
+    alert("To install: in your browser menu choose \"Add to Home Screen\" (iPhone: Share → Add to Home Screen).");
+    return;
+  }
+  DEFERRED_INSTALL.prompt();
+  DEFERRED_INSTALL.userChoice.finally(()=>{
+    DEFERRED_INSTALL = null;
+    const b = document.getElementById("installBtn");
+    if(b) b.style.display = "none";
+  });
+}
+function showUpdateBanner(reg){
+  let el = document.getElementById("updateBanner");
+  if(!el){
+    el = document.createElement("div");
+    el.id = "updateBanner";
+    el.className = "update-banner";
+    document.body.appendChild(el);
+  }
+  el.innerHTML = `<span>A new version is ready.</span>
+    <button class="btn sm primary" onclick="applyUpdate()">Reload</button>
+    <button class="btn sm ghost" onclick="this.parentElement.remove()">Later</button>`;
+  window.__swReg = reg;
+}
+function applyUpdate(){
+  const reg = window.__swReg;
+  if(reg && reg.waiting) reg.waiting.postMessage("SKIP_WAITING");
+  location.reload();
+}
+function updateOnlineStatus(){
+  const el = document.getElementById("offlineChip");
+  if(!el) return;
+  el.style.display = navigator.onLine ? "none" : "inline-flex";
+}
+window.addEventListener("online", updateOnlineStatus);
+window.addEventListener("offline", updateOnlineStatus);
+
 function runLoader(){
   const loader = document.getElementById("loader");
   if(!loader) return;
@@ -3059,6 +3626,7 @@ function runLoader(){
   }
   applyTheme();
   render();
+  updateOnlineStatus();
   if(gistConfigured()) autoPullOnLoad();
   runLoader();
 })();
