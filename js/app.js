@@ -58,7 +58,7 @@ function attendancePrediction(attended, total, target){
 }
 const uid = () => Math.random().toString(36).slice(2,10);
 
-const DATA_VERSION = 5;
+const DATA_VERSION = 6;
 const SESSION_STATUSES = ["Present","Absent","Cancelled"];
 const CT_DEFAULT_COUNT = 4;
 const CT_DEFAULT_OUT_OF = 20;
@@ -161,6 +161,9 @@ function migrateState(fromVersion){
   if(fromVersion < 5){
     migrateV4ToV5();
   }
+  if(fromVersion < 6){
+    migrateV5ToV6();
+  }
   STATE.dataVersion = DATA_VERSION;
 }
 function migrateV1ToV2(){
@@ -238,8 +241,33 @@ function migrateV4ToV5(){
   });
   (STATE.subjects||[]).forEach(s2=>{ if(s2.countsTowardStreak===undefined) s2.countsTowardStreak = false; });
 }
+function migrateV5ToV6(){
+  // The old manual summary had a confusing override/add-to-log switch.
+  // Convert it into a single honest "till this date" baseline.
+  (STATE.subjects||[]).forEach(s=>{
+    if(s.baseline === undefined) s.baseline = null;
+    const m = s.manualAttendance;
+    if(!m || !(Number(m.total) > 0) || s.baseline) return;
+    const cancelled = Number(m.cancelled)||0;
+    const held = (m.countingMode === "held")
+      ? Number(m.total)
+      : Math.max(0, Number(m.total) - cancelled);
+    const attended = Math.min(Number(m.attended)||0, held);
+    // If it used to ADD to the daily log, no dated class should be swallowed,
+    // so the cutoff sits before every record; otherwise it replaced them.
+    let upToDate = m.upToDate || "";
+    if(!upToDate){
+      const mine = (STATE.sessions||[]).filter(x=>x.subjectId===s.id).map(x=>x.date).sort();
+      if(m.addToLog) upToDate = mine.length ? shiftISO(mine[0], -1) : shiftISO(todayISO(), -1);
+      else upToDate = mine.length ? mine[mine.length-1] : todayISO();
+    }
+    s.baseline = {upToDate, held, attended, cancelled};
+    s.manualAttendance = null;
+  });
+}
 function normalizeState(){
   if(!STATE.settings) STATE.settings = {theme:"light", animations:true};
+  (STATE.subjects||[]).forEach(s=>{ if(s.baseline === undefined) s.baseline = null; });
   if(!STATE.sessions) STATE.sessions = [];
   if(!STATE.ctSchedule) STATE.ctSchedule = [];
   if(!STATE.syllabus) STATE.syllabus = [];
@@ -273,6 +301,14 @@ function normalizeState(){
     (day.tasks||[]).forEach(t=>{ if(t.progress===undefined) t.progress = t.done ? 100 : 0; });
   });
   (STATE.ctMarks||[]).forEach(c=>{ if(!c.outOf) c.outOf = CT_DEFAULT_OUT_OF; });
+  // Invariant: a Theory subject always starts with its CT slots. Only seed when it
+  // has none at all, so slots you deliberately deleted are never resurrected.
+  (STATE.subjects||[]).forEach(s=>{
+    if(s.type === "Theory" && !STATE.ctMarks.some(c=>c.subjectId===s.id)) seedCtSlots(s.id);
+  });
+  // Labs never have CTs.
+  const labIds = new Set((STATE.subjects||[]).filter(s=>s.type==="Lab").map(s=>s.id));
+  if(labIds.size) STATE.ctMarks = STATE.ctMarks.filter(c=>!labIds.has(c.subjectId));
 }
 function saveState(){
   if(!STATE._meta) STATE._meta = {};
@@ -578,7 +614,7 @@ function renderSidebar(){
   const theme = (STATE.settings && STATE.settings.theme) || "light";
   let html = `<div class="brand">
     <div class="name">Life Tracker</div>
-    <div class="sub">Plan · Track · Learn · Build</div>
+    <div class="sub">Plan · Track · Build</div>
   </div>
   <div class="theme-toggle">
     <button class="${theme==='light'?'active':''}" onclick="setTheme('light')">🕷 SPIDER</button>
@@ -791,7 +827,7 @@ function renderDay(iso){
         ${SESSION_STATUSES.map(x=>`<button class="btn sm ${sess.status===x?(x==='Present'?'primary':x==='Absent'?'danger-fill':'neutral-fill'):''}" onclick="setSessionStatus('${sess.id}','${x}')">${x}</button>`).join("")}
       </div>
     </div>`;
-  }).join("") : `<div class="empty">No classes recorded for ${dowName}.<br><button class="btn sm primary" style="margin-top:8px;" onclick="ATT_WEEK=weekStartOf('${iso}');ATT_TAB='week';navigate('attendance')">Set up this week →</button></div>`;
+  }).join("") : `<div class="empty">No classes recorded for ${dowName}.<br><button class="btn sm primary" style="margin-top:8px;" onclick="ATT_MARK_DATE='${iso}';ATT_VIEW='mark';navigate('attendance')">Set up this week →</button></div>`;
 
   const tasksHtml = day.tasks.map(t=>`
     <div class="list-item" style="align-items:flex-start;flex-wrap:wrap;">
@@ -1134,10 +1170,10 @@ function renderPrayersPage(){
     <div class="kpi" style="background:var(--accent-red-soft);"><div class="label" style="color:var(--accent-red);">Current Streak</div><div class="value" style="color:var(--accent-red);">${curStreak}d</div><div class="sub">consecutive perfect days</div></div>
     <div class="kpi" style="background:var(--paper);"><div class="label">Days Tracked</div><div class="value">${isos.length}</div><div class="sub">this month</div></div>
   </div>
-  <div class="card card-pad" style="overflow-x:auto;">
+  <div class="card card-pad"><div class="table-wrap">
     <table><thead><tr><th>Prayer</th>${isos.map(iso=>`<th style="text-align:center;">${iso.slice(8)}</th>`).join("")}<th>%</th></tr></thead>
     <tbody>${rows.map(r=>`<tr><td style="font-weight:700;">${r.name}</td>${r.cells}<td><b>${r.pct}%</b></td></tr>`).join("")}</tbody></table>
-  </div>`;
+  </div></div>`;
 }
 function pageMonthShift(delta, cb){
   PAGE_MONTH.m += delta;
@@ -1171,9 +1207,9 @@ function renderHabitsPage(){
     <div class="row"><button class="btn sm" onclick="pageMonthShift(-1,render)">← Prev</button><h2 style="min-width:190px;text-align:center;">${monthName}</h2><button class="btn sm" onclick="pageMonthShift(1,render)">Next →</button></div>
     <div class="row"><input type="text" id="newHabitName" placeholder="New habit name…" style="width:220px;"><button class="btn primary sm" onclick="addHabit()">+ Add Habit</button></div>
   </div>
-  <div class="card card-pad" style="overflow-x:auto;">
+  <div class="card card-pad"><div class="table-wrap">
     ${STATE.habitsList.length ? `<table style="min-width:900px;"><thead><tr><th style="white-space:nowrap;position:sticky;left:0;background:var(--card);box-shadow:2px 0 4px rgba(0,0,0,0.04);z-index:3;">Habit</th>${isos.map(iso=>`<th style="text-align:center;">${iso.slice(8)}</th>`).join("")}<th>%</th><th>Streak</th></tr></thead><tbody>${rows}</tbody></table>` : `<div class="empty"><div class="big">✓</div>No habits yet — add your first one above.</div>`}
-  </div>`;
+  </div></div>`;
 }
 function addHabit(){
   const input = document.getElementById("newHabitName");
@@ -1234,10 +1270,18 @@ function renderTasksPage(){
   </div>`;
 }
 
+let TRASH_SEL = new Set();
 function renderTrashPage(){
   const items = STATE.trash.slice().sort((a,b)=> (b.deletedDate||"").localeCompare(a.deletedDate||""));
-  const rows = items.map(t=>`
-    <div class="list-item" style="flex-wrap:wrap;">
+  // drop stale selections
+  const ids = new Set(items.map(t=>t.id));
+  TRASH_SEL.forEach(id=>{ if(!ids.has(id)) TRASH_SEL.delete(id); });
+  const allSelected = items.length>0 && TRASH_SEL.size===items.length;
+
+  const rows = items.map(t=>{
+    const sel = TRASH_SEL.has(t.id);
+    return `<div class="list-item" style="flex-wrap:wrap;${sel?'background:var(--accent-soft);border-radius:8px;':''}">
+      <div class="checkbox ${sel?'checked':''}" onclick="toggleTrashSel('${t.id}')">${sel?'✓':''}</div>
       <div style="flex:1;min-width:160px;">
         <div style="font-weight:600;">${escapeHtml(t.text)}</div>
         <div class="row" style="gap:6px;margin-top:4px;flex-wrap:wrap;">
@@ -1247,14 +1291,62 @@ function renderTrashPage(){
       </div>
       <div class="row" style="gap:6px;">
         <button class="btn sm" onclick="restoreFromTrash('${t.id}')">Restore</button>
-        <button class="btn sm danger" onclick="permanentlyDeleteFromTrash('${t.id}')">Delete forever</button>
+        <button class="btn sm danger" onclick="permanentlyDeleteFromTrash('${t.id}')">Delete</button>
       </div>
-    </div>`).join("");
+    </div>`;
+  }).join("");
+
+  const bulk = items.length ? `<div class="bulk-bar">
+    <div class="checkbox ${allSelected?'checked':''}" onclick="toggleTrashSelAll()">${allSelected?'✓':''}</div>
+    <span class="bulk-count">${TRASH_SEL.size ? `${TRASH_SEL.size} selected` : `Select all (${items.length})`}</span>
+    <div style="flex:1;"></div>
+    ${TRASH_SEL.size ? `
+      <button class="btn sm" onclick="restoreSelectedTrash()">Restore selected</button>
+      <button class="btn sm danger" onclick="deleteSelectedTrash()">Delete selected</button>` : ''}
+    <button class="btn sm danger" onclick="emptyTrash()">Empty trash</button>
+  </div>` : "";
+
   return `
-  <p class="muted" style="margin-bottom:14px;">Tasks you trash land here instead of vanishing — restore them or delete them for good.</p>
+  <div class="page-head">
+    <div class="sub">Trashed tasks wait here. Tick several and act on them together, or empty the whole bin at once.</div>
+  </div>
+  ${bulk}
   <div class="card card-pad">
     ${items.length ? rows : `<div class="empty"><div class="big">🗑</div>Trash is empty.</div>`}
   </div>`;
+}
+function toggleTrashSel(id){
+  if(TRASH_SEL.has(id)) TRASH_SEL.delete(id); else TRASH_SEL.add(id);
+  render();
+}
+function toggleTrashSelAll(){
+  if(TRASH_SEL.size === STATE.trash.length) TRASH_SEL.clear();
+  else STATE.trash.forEach(t=>TRASH_SEL.add(t.id));
+  render();
+}
+function restoreSelectedTrash(){
+  const ids = Array.from(TRASH_SEL);
+  if(!ids.length) return;
+  ids.forEach(id=>{
+    const idx = STATE.trash.findIndex(x=>x.id===id);
+    if(idx<0) return;
+    const [item] = STATE.trash.splice(idx,1);
+    const {originalDate, deletedDate, ...task} = item;
+    getDay(originalDate || todayISO()).tasks.push(task);
+  });
+  TRASH_SEL.clear(); saveState(); render();
+}
+function deleteSelectedTrash(){
+  const n = TRASH_SEL.size;
+  if(!n) return;
+  if(!confirm(`Permanently delete ${n} task(s)? This cannot be undone.`)) return;
+  STATE.trash = STATE.trash.filter(t=>!TRASH_SEL.has(t.id));
+  TRASH_SEL.clear(); saveState(); render();
+}
+function emptyTrash(){
+  if(!STATE.trash.length) return;
+  if(!confirm(`Permanently delete all ${STATE.trash.length} task(s) in the trash? This cannot be undone.`)) return;
+  STATE.trash = []; TRASH_SEL.clear(); saveState(); render();
 }
 
 /* ============================================================
@@ -1353,269 +1445,468 @@ function clearWeekSessions(startIso){
 
 /* Attendance figures now come from sessions. A manual summary, when set,
    is ADDED to or REPLACES the session-derived numbers exactly as before. */
+/* ============================================================
+   ATTENDANCE MODEL
+   Two sources, combined with no ambiguity:
+     1) BASELINE — "up to <date> I had N held, A attended, C cancelled".
+        One honest snapshot for everything before you started marking daily.
+     2) DATED SESSIONS — real classes on real dates AFTER the baseline date.
+   Sessions on or before the baseline date are kept as history but not
+   double-counted, so the two can never disagree.
+   ============================================================ */
+function subjectBaseline(s){
+  const b = s.baseline;
+  if(!b || !(Number(b.held) > 0)) return null;
+  return {
+    upToDate: b.upToDate || "",
+    held: Math.max(0, Number(b.held)||0),
+    attended: Math.max(0, Number(b.attended)||0),
+    cancelled: Math.max(0, Number(b.cancelled)||0)
+  };
+}
 function subjectAttendanceStats(s){
-  const mine = sessionsForSubject(s.id);
-  let present=0, absent=0, cancelled=0;
-  mine.forEach(x=>{
+  const base = subjectBaseline(s);
+  const cutoff = base ? base.upToDate : "";
+  let present=0, absent=0, cancelled=0, unmarked=0, ignored=0;
+  sessionsForSubject(s.id).forEach(x=>{
+    if(cutoff && x.date <= cutoff){ ignored++; return; }   // covered by the baseline
     if(x.status==="Present") present++;
     else if(x.status==="Absent") absent++;
     else if(x.status==="Cancelled") cancelled++;
+    else unmarked++;
   });
-  const unmarked = mine.filter(x=>!x.status).length;
-
-  const m = s.manualAttendance;
-  let source="log", effAttended=present, effAbsent=absent, effCancelled=cancelled;
-  let effHeld = present + absent;
-
-  if(m && Number(m.total) > 0){
-    source = "manual";
-    const mode = m.countingMode || "total";
-    effCancelled = Number(m.cancelled)||0;
-    if(mode === "held"){
-      effHeld = Number(m.total);
-      effAttended = Number(m.attended)||0;
-    } else {
-      effHeld = Math.max(0, Number(m.total) - effCancelled);
-      effAttended = Number(m.attended)||0;
-    }
-    effAbsent = Math.max(0, effHeld - effAttended);
-    if(m.addToLog){
-      effHeld += present + absent;
-      effAttended += present;
-      effAbsent += absent;
-      effCancelled += cancelled;
-      source = "manual+log";
-    }
-  }
-  const pct = effHeld ? (effAttended/effHeld*100) : null;
+  const liveHeld = present + absent;
+  const effAttended  = (base ? base.attended : 0) + present;
+  const effHeld      = (base ? base.held : 0) + liveHeld;
+  const effCancelled = (base ? base.cancelled : 0) + cancelled;
+  const effAbsent    = Math.max(0, effHeld - effAttended);
+  const pct  = effHeld ? (effAttended/effHeld*100) : null;
   const pred = effHeld ? attendancePrediction(effAttended, effHeld) : null;
-  return {present, absent, cancelled, unmarked, effAttended, effAbsent, effCancelled, effHeld, pct, source, pred, m};
+  return {present, absent, cancelled, unmarked, ignored, base,
+          effAttended, effAbsent, effCancelled, effHeld, pct, pred,
+          source: base ? (liveHeld ? "baseline+dated" : "baseline") : "dated"};
+}
+function overallAttendance(){
+  let a=0,h=0;
+  STATE.subjects.forEach(s=>{ const st=subjectAttendanceStats(s); a+=st.effAttended; h+=st.effHeld; });
+  return h ? (a/h*100) : null;
 }
 
 /* ============================================================
-   ATTENDANCE PAGE — week setup + per-subject summary
+   ATTENDANCE PAGE — subjects first, then day marking, then week setup
    ============================================================ */
-let ATT_WEEK = null;              // week start iso
-let ATT_TAB = "week";             // "week" | "summary"
-let MANUAL_ATT_OPEN = null;
+let ATT_WEEK = null;
+let ATT_VIEW = "subjects";     // subjects | mark | week
+let ATT_MARK_DATE = null;
+let MODAL = null;              // {kind:"subject"|"baseline"|"addclass", ...}
 
 function renderAttendancePage(){
   if(!ATT_WEEK) ATT_WEEK = weekStartOf(todayISO());
-  return ATT_TAB === "week" ? renderAttendanceWeek() : renderAttendanceSummary();
+  if(!ATT_MARK_DATE) ATT_MARK_DATE = todayISO();
+
+  const stats = STATE.subjects.map(s=>({s, ...subjectAttendanceStats(s)}));
+  const risk = stats.filter(x=>x.pct!==null && x.pct<75).length;
+  const overall = overallAttendance();
+  const todays = sessionsOn(todayISO()).length;
+  const unmarked = STATE.sessions.filter(x=>!x.status).length;
+
+  const tiles = `<div class="tiles">
+    ${statTile("Overall", overall===null?"—":overall.toFixed(1)+"%", "▣", overall===null?"b":(overall>=75?"c":"a"), "")}
+    ${statTile("Below 75%", String(risk), "⚠", risk?"a":"c", risk?"subjects at risk":"all safe")}
+    ${statTile("Today", String(todays), "📅", "b", todays?"classes scheduled":"nothing scheduled")}
+    ${statTile("Unmarked", String(unmarked), "○", unmarked?"d":"c", unmarked?"need a status":"all marked")}
+  </div>`;
+
+  const seg = `<div class="seg" style="margin-bottom:18px;">
+    <button class="${ATT_VIEW==='subjects'?'active':''}" onclick="ATT_VIEW='subjects';render()">Subjects</button>
+    <button class="${ATT_VIEW==='mark'?'active':''}" onclick="ATT_VIEW='mark';render()">Mark a day</button>
+    <button class="${ATT_VIEW==='week'?'active':''}" onclick="ATT_VIEW='week';render()">Week setup</button>
+  </div>`;
+
+  let body;
+  if(ATT_VIEW==="subjects") body = attSubjectsView(stats);
+  else if(ATT_VIEW==="mark") body = attMarkView();
+  else body = attWeekView();
+
+  return `
+  <div class="page-head">
+    <div class="sub" style="max-width:560px;">Enter where you stand today with a till-date summary, then mark classes as they happen — the two are combined without ever double-counting.</div>
+    <button class="btn primary" onclick="openSubjectModal()">+ Add subject</button>
+  </div>
+  ${tiles}
+  ${seg}
+  ${body}
+  ${renderModal()}`;
 }
-function attTabs(){
-  return `<div class="pill-tabs" style="margin-bottom:16px;">
-    <button class="pill-tab ${ATT_TAB==='week'?'active':''}" onclick="ATT_TAB='week';render()">🗓 Week Setup &amp; Marking</button>
-    <button class="pill-tab ${ATT_TAB==='summary'?'active':''}" onclick="ATT_TAB='summary';render()">📊 Subject Summary</button>
+function statTile(label, value, icon, tint, sub){
+  if(value === "—") value = '<span style="font-size:15px;color:var(--ink-soft);font-family:var(--font-body);">no data</span>';
+  const t = {a:["--tint-a","--tint-a-ink"],b:["--tint-b","--tint-b-ink"],c:["--tint-c","--tint-c-ink"],
+             d:["--tint-d","--tint-d-ink"],e:["--tint-e","--tint-e-ink"]}[tint]||["--tint-b","--tint-b-ink"];
+  return `<div class="tile">
+    <div class="chip-ic" style="background:var(${t[0]});color:var(${t[1]});">${icon}</div>
+    <div class="tile-body">
+      <div class="tile-val">${value}</div>
+      <div class="tile-lbl" title="${escapeHtml(sub||label)}">${escapeHtml(label)}</div>
+    </div>
   </div>`;
 }
-function shiftAttWeek(n){
-  const d = parseISO(ATT_WEEK);
-  d.setDate(d.getDate() + n*7);
-  ATT_WEEK = isoOfDate(d);
-  render();
+
+/* ---------- subjects ---------- */
+function attSubjectsView(stats){
+  const cards = stats.map(x=>{
+    const s = x.s;
+    const pct = x.pct;
+    const col = pct===null ? "var(--ink-soft)" : (pct>=75 ? "var(--success)" : "var(--danger)");
+    const baseLine = x.base
+      ? `Till ${x.base.upToDate?fmtShort(x.base.upToDate):"—"}: ${x.base.attended}/${x.base.held}${x.present+x.absent?` · ${x.present+x.absent} marked since`:""}`
+      : (x.present+x.absent ? `${x.present+x.absent} class(es) marked` : `No data yet`);
+    return `<div class="subj-card ${pct!==null&&pct<75?'risk':''}">
+      <div class="subj-top">
+        <div style="flex:1;min-width:0;">
+          <div class="subj-name">${escapeHtml(s.name)}</div>
+          <div class="subj-meta">${escapeHtml(s.code||'')}${s.code?' · ':''}${s.type} · ${s.credit} cr${s.type==='Lab'&&Number(s.credit)<1.5?' · alternate weeks':''}</div>
+        </div>
+        <div class="subj-pct" style="color:${col};">${pct===null?'—':pct.toFixed(1)+'%'}</div>
+      </div>
+      <div>
+        <div class="subj-bar"><i style="width:${pct===null?0:Math.min(100,pct)}%;background:${col};"></i><span class="mark" style="left:75%;" title="75% required"></span></div>
+        <div class="muted" style="font-size:10.5px;margin-top:5px;">${escapeHtml(baseLine)}</div>
+      </div>
+      <div class="subj-stats">
+        <span class="pillstat p">${x.effAttended} present</span>
+        <span class="pillstat a">${x.effAbsent} absent</span>
+        ${x.effCancelled?`<span class="pillstat c">${x.effCancelled} cancelled</span>`:''}
+        ${x.unmarked?`<span class="pillstat" style="background:var(--tint-d);color:var(--tint-d-ink);">${x.unmarked} unmarked</span>`:''}
+      </div>
+      ${x.pred ? `<div style="font-size:11.5px;color:var(--ink-soft);">${pct>=75
+          ? `Can still miss <b style="color:var(--ink);">${x.pred.canMiss}</b> class(es)`
+          : `Attend <b style="color:var(--danger);">${x.pred.needToAttend}</b> in a row to reach 75%`}</div>` : ''}
+      <div class="subj-foot">
+        <button class="btn sm primary" onclick="openBaselineModal('${s.id}')">${x.base?'Edit till-date':'Set till-date'}</button>
+        <button class="btn sm" onclick="openSubjectModal('${s.id}')">Edit</button>
+        <button class="btn sm danger" onclick="deleteSubject('${s.id}')">Delete</button>
+      </div>
+    </div>`;
+  }).join("");
+
+  return `<div class="subj-grid">
+    ${cards}
+    <button class="add-subj-card" onclick="openSubjectModal()">
+      <span class="plus">+</span>
+      <span style="font-weight:700;font-size:13px;">Add a subject</span>
+      <span style="font-size:11.5px;">Theory or Lab, with credit</span>
+    </button>
+  </div>`;
 }
-function renderAttendanceWeek(){
+
+/* ---------- mark a day ---------- */
+function attMarkView(){
+  const d = ATT_MARK_DATE;
+  const list = sessionsOn(d).sort((a,b)=>(a.time||"").localeCompare(b.time||""));
+  const rows = list.map(sess=>{
+    const subj = STATE.subjects.find(x=>x.id===sess.subjectId);
+    const st = sess.status;
+    const cls = st==="Present"?"is-present":st==="Absent"?"is-absent":st==="Cancelled"?"is-cancelled":"is-blank";
+    return `<div class="mark-row ${cls}">
+      <div class="mark-main">
+        <div class="mark-name">${subj?escapeHtml(subj.name):'(removed subject)'}</div>
+        <div class="mark-time">${escapeHtml(sess.time||'no time set')}</div>
+      </div>
+      <div class="mark-btns">
+        <button class="mbtn ${st==='Present'?'on-p':''}" onclick="setSessionStatus('${sess.id}','Present')">Present</button>
+        <button class="mbtn ${st==='Absent'?'on-a':''}" onclick="setSessionStatus('${sess.id}','Absent')">Absent</button>
+        <button class="mbtn ${st==='Cancelled'?'on-c':''}" onclick="setSessionStatus('${sess.id}','Cancelled')">Cancelled</button>
+        <button class="icon-btn" onclick="deleteSession('${sess.id}')" title="Remove this class">✕</button>
+      </div>
+    </div>`;
+  }).join("");
+
+  const fromRoutine = weekPlan(weekStartOf(d)).filter(r=>r.date===d && !r.session);
+  return `
+  <div class="card card-pad">
+    <div class="section-head">
+      <h3>${fmtDate(d)}</h3>
+      <div class="row" style="gap:6px;">
+        <button class="btn sm" onclick="setMarkDate('${shiftISO(d,-1)}')">←</button>
+        <button class="btn sm ${d===todayISO()?'primary':''}" onclick="setMarkDate('${todayISO()}')">Today</button>
+        <button class="btn sm" onclick="setMarkDate('${shiftISO(d,1)}')">→</button>
+        <input type="date" value="${d}" style="width:150px;" onchange="if(this.value)setMarkDate(this.value)">
+      </div>
+    </div>
+    ${list.length ? `<div class="mark-list">${rows}</div>`
+      : `<div class="empty"><div class="big">📅</div>No classes recorded for this day.</div>`}
+    ${fromRoutine.length ? `<div class="divider"></div>
+      <div class="muted" style="font-size:12.5px;margin-bottom:8px;">From your routine, not yet added:</div>
+      <div class="row" style="gap:7px;flex-wrap:wrap;">
+        ${fromRoutine.map(r=>`<button class="btn sm" onclick="addAndMark('${d}','${r.subject.id}','${escapeHtml(r.time)}','')">+ ${escapeHtml(r.subject.name)}${r.time?` (${escapeHtml(r.time)})`:''}</button>`).join("")}
+      </div>` : ''}
+    <div class="divider"></div>
+    <button class="btn sm" onclick="openAddClassModal('${d}')">+ Add a class manually</button>
+  </div>`;
+}
+function setMarkDate(d){ ATT_MARK_DATE = d; render(); }
+
+/* ---------- week setup ---------- */
+function attWeekView(){
   const start = ATT_WEEK;
   const dates = weekDates(start);
   const rows = weekPlan(start);
-  const parity = getWeekParity(start);
   const pending = rows.filter(r=>!r.session).length;
-
-  const byDate = {};
-  dates.forEach(d=> byDate[d] = []);
-  rows.forEach(r=> byDate[r.date].push(r));
-  // ad-hoc sessions that aren't in the routine at all (routine changed)
+  const byDate = {}; dates.forEach(x=>byDate[x]=[]);
+  rows.forEach(r=>byDate[r.date].push(r));
   STATE.sessions.filter(s=>dates.includes(s.date)).forEach(s=>{
-    const inRoutine = rows.some(r=>r.session && r.session.id===s.id);
-    if(!inRoutine){
-      const subj = STATE.subjects.find(x=>x.id===s.subjectId);
-      byDate[s.date].push({date:s.date, dow:BD_DOW_NAMES[dowIndexBD(s.date)], time:s.time,
-                           subject:subj||{id:s.subjectId,name:"(removed subject)",type:"Theory"},
-                           biweekly:false, suggested:true, session:s, adhoc:true});
-    }
+    if(rows.some(r=>r.session && r.session.id===s.id)) return;
+    const subj = STATE.subjects.find(x=>x.id===s.subjectId);
+    byDate[s.date].push({date:s.date, time:s.time, subject:subj||{id:s.subjectId,name:"(removed)",type:"Theory"},
+                         biweekly:false, session:s, adhoc:true});
   });
 
-  const dayCards = dates.map(date=>{
+  const cols = dates.map(date=>{
     const list = byDate[date].sort((a,b)=>(a.time||"").localeCompare(b.time||""));
-    const isToday = date===todayISO();
     const items = list.map(r=>{
-      const sess = r.session;
-      const st = sess ? sess.status : "";
-      const statusBtns = SESSION_STATUSES.map(x=>{
-        const cls = st===x ? (x==="Present"?"btn sm primary":x==="Absent"?"btn sm danger-fill":"btn sm neutral-fill") : "btn sm";
-        return `<button class="${cls}" onclick="${sess?`setSessionStatus('${sess.id}','${x}')`:`addAndMark('${date}','${r.subject.id}','${r.time}','${x}')`}">${x[0]}</button>`;
-      }).join("");
-      return `<div class="sess-row ${st?('sess-'+st.toLowerCase()):''}">
-        <div style="flex:1;min-width:0;">
-          <div class="sess-name">${escapeHtml(r.subject.name)}${r.adhoc?' <span class="badge neutral" style="font-size:9px;">extra</span>':''}</div>
-          <div class="sess-meta">${escapeHtml(r.time||'—')}${r.biweekly?' · biweekly lab':''}</div>
-        </div>
-        <div class="row" style="gap:3px;flex-wrap:nowrap;">
-          ${sess ? statusBtns : `<button class="btn sm" onclick="addAndMark('${date}','${r.subject.id}','${r.time}','')">+ Hold</button>`}
-          ${sess ? `<button class="icon-btn" onclick="deleteSession('${sess.id}')" title="Remove this class">✕</button>` : ''}
-        </div>
+      const sess = r.session, st = sess?sess.status:"";
+      return `<div class="wk-item">
+        <div class="wk-name">${escapeHtml(r.subject.name)}${r.adhoc?' <span class="badge neutral" style="font-size:8px;">extra</span>':''}</div>
+        <div class="wk-time">${escapeHtml(r.time||'—')}${r.biweekly?' · biweekly':''}</div>
+        ${sess ? `<div class="wk-btns">
+            <button class="${st==='Present'?'on-p':''}" onclick="setSessionStatus('${sess.id}','Present')">P</button>
+            <button class="${st==='Absent'?'on-a':''}" onclick="setSessionStatus('${sess.id}','Absent')">A</button>
+            <button class="${st==='Cancelled'?'on-c':''}" onclick="setSessionStatus('${sess.id}','Cancelled')">C</button>
+            <button onclick="deleteSession('${sess.id}')" title="Remove">✕</button>
+          </div>`
+        : `<button class="btn sm" style="width:100%;" onclick="addAndMark('${date}','${r.subject.id}','${escapeHtml(r.time)}','')">+ Hold this class</button>`}
       </div>`;
-    }).join("") || `<div class="muted" style="font-size:12px;padding:6px 0;">No classes</div>`;
-    return `<div class="card card-pad ${isToday?'day-today':''}">
-      <div class="between" style="margin-bottom:8px;">
-        <div>
-          <div style="font-weight:700;font-size:13px;">${BD_DOW_NAMES[dowIndexBD(date)]}</div>
-          <div class="muted" style="font-size:11px;">${fmtShort(date)}</div>
-        </div>
-        ${isToday?'<span class="badge ok">today</span>':''}
+    }).join("") || `<div class="muted" style="font-size:11.5px;padding:6px 0;">No classes</div>`;
+    return `<div class="wk-col ${date===todayISO()?'today':''}">
+      <div class="wk-head">
+        <div><div class="wk-dow">${BD_DOW_NAMES[dowIndexBD(date)]}</div><div class="wk-date">${fmtShort(date)}</div></div>
+        ${date===todayISO()?'<span class="badge ok">today</span>':''}
       </div>
       ${items}
-      <button class="btn sm ghost" style="width:100%;margin-top:8px;" onclick="openAdhoc('${date}')">+ Add class</button>
-      ${ADHOC_OPEN===date?adhocForm(date):''}
+      <button class="btn sm ghost" style="width:100%;margin-top:8px;" onclick="openAddClassModal('${date}')">+ Add</button>
     </div>`;
   }).join("");
 
   return `
-  ${attTabs()}
-  <div class="between" style="margin-bottom:14px;">
-    <div class="row">
-      <button class="btn sm" onclick="shiftAttWeek(-1)">← Prev week</button>
-      <div style="font-weight:700;min-width:170px;text-align:center;">${fmtShort(dates[0])} — ${fmtShort(dates[6])}</div>
-      <button class="btn sm" onclick="shiftAttWeek(1)">Next week →</button>
-      <button class="btn sm" onclick="ATT_WEEK=weekStartOf(todayISO());render()">This week</button>
-      <span class="badge neutral">${parity} week</span>
-    </div>
-    <div class="row">
-      <button class="btn sm primary" onclick="generateWeek('${start}')">⚡ Generate from routine${pending?` (${pending})`:''}</button>
-      <button class="btn sm" onclick="generateWeek('${start}',{includeAllLabs:true})" title="Include every biweekly lab too">+ incl. all labs</button>
-      <button class="btn sm" onclick="if(confirm('Remove unmarked classes from this week? Marked ones are kept.'))clearWeekSessions('${start}')">Clear unmarked</button>
+  <div class="card card-pad" style="margin-bottom:16px;">
+    <div class="section-head" style="margin-bottom:0;">
+      <div class="row" style="gap:7px;">
+        <button class="btn sm" onclick="shiftAttWeek(-1)">← Prev</button>
+        <b style="min-width:150px;text-align:center;">${fmtShort(dates[0])} — ${fmtShort(dates[6])}</b>
+        <button class="btn sm" onclick="shiftAttWeek(1)">Next →</button>
+        <button class="btn sm" onclick="ATT_WEEK=weekStartOf(todayISO());render()">This week</button>
+        <span class="badge neutral">${getWeekParity(start)} week</span>
+      </div>
+      <div class="row" style="gap:7px;">
+        <button class="btn sm primary" onclick="generateWeek('${start}')">⚡ Fill from routine${pending?` (${pending})`:''}</button>
+        <button class="btn sm" onclick="generateWeek('${start}',{includeAllLabs:true})" title="Also add biweekly labs that fall on the other week">+ all labs</button>
+        <button class="btn sm" onclick="if(confirm('Remove unmarked classes from this week? Marked ones stay.'))clearWeekSessions('${start}')">Clear unmarked</button>
+      </div>
     </div>
   </div>
   <p class="muted" style="margin:0 0 14px;font-size:12.5px;">
-    Each class is a real dated entry. <b>Generate from routine</b> fills the week and automatically includes the 0.75-credit labs only on their week — if that's wrong this week, add or remove one with a single click. P = Present, A = Absent, C = Cancelled; click the same button again to unmark.
+    Biweekly (under 1.5&nbsp;cr) labs are filled in only on their own week — if this week differs, add or remove one with a single click.
   </p>
-  <div class="routine-grid">${dayCards}</div>`;
+  <div class="wk-grid">${cols}</div>`;
 }
-let ADHOC_OPEN = null;
-function openAdhoc(date){ ADHOC_OPEN = ADHOC_OPEN===date ? null : date; render(); }
-function adhocForm(date){
-  const opts = STATE.subjects.map(s=>`<option value="${s.id}">${escapeHtml(s.name)}</option>`).join("");
-  return `<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
-    <select id="adhocSubj-${date}" style="margin-bottom:6px;font-size:12px;">${opts||'<option value="">Add a subject first</option>'}</select>
-    <input type="text" id="adhocTime-${date}" placeholder="e.g. 10:00-11:00" style="margin-bottom:6px;font-size:12px;">
-    <button class="btn sm primary" style="width:100%;" onclick="addAdhoc('${date}')">Add to ${fmtShort(date)}</button>
-  </div>`;
-}
-function addAdhoc(date){
-  const subjectId = document.getElementById(`adhocSubj-${date}`).value;
-  const time = document.getElementById(`adhocTime-${date}`).value.trim();
-  if(!subjectId) return;
-  addSession(date, subjectId, time, "");
-  ADHOC_OPEN = null;
-  saveState(); render();
-}
-function addAndMark(date, subjectId, time, status){
-  addSession(date, subjectId, time, status);
-  saveState(); render();
-}
+function shiftAttWeek(n){ ATT_WEEK = shiftISO(ATT_WEEK, n*7); render(); }
 
-function renderAttendanceSummary(){
-  const stats = STATE.subjects.map(s=>({s, ...subjectAttendanceStats(s)}));
-  const rows = stats.map(st=>`
-    <tr>
-      <td style="font-weight:700;">${escapeHtml(st.s.name)}<div class="muted" style="font-size:11px;">${escapeHtml(st.s.code||'')}</div></td>
-      <td><span class="badge ${st.s.type==='Lab'?'warn':'neutral'}">${st.s.type}</span><div class="muted" style="font-size:10.5px;margin-top:3px;">${subjectFrequencyLabel(st.s)}</div></td>
-      <td class="mono">${st.effAttended}</td>
-      <td class="mono">${st.effAbsent}</td>
-      <td class="mono">${st.effCancelled}</td>
-      <td class="mono">${st.effHeld}${st.source!=='log'?` <span class="badge neutral" style="font-size:9px;">${st.source==='manual+log'?'man+log':'manual'}</span>`:''}</td>
-      <td>${st.pct===null?'<span class="muted">—</span>':`<b style="color:${st.pct>=75?'var(--success)':'var(--danger)'};">${st.pct.toFixed(2)}%</b>`}</td>
-      <td>${st.pct===null?'':(st.pct>=75?'<span class="badge ok">Safe</span>':'<span class="badge bad">Below 75%</span>')}</td>
-      <td style="font-size:11.5px;">${st.pred?(st.pct>=75?`can miss <b>${st.pred.canMiss}</b>`:`need <b>${st.pred.needToAttend}</b> in a row`):'—'}</td>
-      <td>${st.unmarked?`<span class="badge warn">${st.unmarked} unmarked</span>`:''}</td>
-      <td><button class="btn sm" onclick="toggleManualAttendance('${st.s.id}')">${st.m?'Edit':'+ Manual'}</button></td>
-      <td><button class="icon-btn" onclick="deleteSubject('${st.s.id}')">✕</button></td>
-    </tr>
-    ${MANUAL_ATT_OPEN===st.s.id?`<tr><td colspan="12" style="background:var(--paper);">
-      <div style="padding:10px 0;">
-        <div class="row" style="flex-wrap:wrap;margin-bottom:10px;">
-          <div style="min-width:230px;"><label class="field-label">"Total classes" means</label>
-            <select id="manMode-${st.s.id}" style="width:100%;">
-              <option value="total" ${(st.m&&st.m.countingMode)==='held'?'':'selected'}>All scheduled (cancelled subtracted)</option>
-              <option value="held" ${(st.m&&st.m.countingMode)==='held'?'selected':''}>Only classes actually held</option>
-            </select></div>
-          <div style="min-width:220px;"><label class="field-label">Combine with dated sessions?</label>
-            <select id="manAdd-${st.s.id}" style="width:100%;">
-              <option value="no" ${st.m&&st.m.addToLog?'':'selected'}>Override them</option>
-              <option value="yes" ${st.m&&st.m.addToLog?'selected':''}>Add to them</option>
-            </select></div>
-        </div>
-        <div class="row" style="flex-wrap:wrap;">
-          <div><label class="field-label">Up to date</label><input type="date" id="manUpTo-${st.s.id}" value="${(st.m&&st.m.upToDate)||''}" style="width:150px;"></div>
-          <div><label class="field-label">Total</label><input type="number" id="manTotal-${st.s.id}" value="${st.m?st.m.total:''}" style="width:100px;"></div>
-          <div><label class="field-label">Attended</label><input type="number" id="manAttended-${st.s.id}" value="${st.m?st.m.attended:''}" style="width:100px;"></div>
-          <div><label class="field-label">Cancelled</label><input type="number" id="manCancelled-${st.s.id}" value="${st.m?st.m.cancelled:''}" style="width:100px;"></div>
-          <div style="align-self:flex-end;" class="row">
-            <button class="btn primary sm" onclick="saveManualAttendance('${st.s.id}')">Save</button>
-            ${st.m?`<button class="btn sm danger" onclick="clearManualAttendance('${st.s.id}')">Clear</button>`:''}
-          </div>
-        </div>
-        <div class="muted" style="font-size:11px;margin-top:8px;">Dated sessions so far: ${st.present} present · ${st.absent} absent · ${st.cancelled} cancelled.</div>
-      </div></td></tr>`:''}`).join("") || "";
-
-  return `
-  ${attTabs()}
-  <div class="between" style="margin-bottom:16px;">
-    <p class="muted" style="max-width:460px;">Percentages come from your dated sessions. A manual summary can override or add to them per subject.</p>
-    <div class="row" style="flex-wrap:wrap;max-width:500px;">
-      <input type="text" id="newSubjName" placeholder="Subject name" style="width:150px;">
-      <input type="text" id="newSubjCode" placeholder="Code" style="width:80px;">
-      <select id="newSubjType" style="width:90px;"><option>Theory</option><option>Lab</option></select>
-      <input type="number" id="newSubjCredit" placeholder="Credit" step="0.25" style="width:70px;" value="3">
-      <select id="newSubjLabWeek" style="width:110px;"><option value="even">Even weeks</option><option value="odd">Odd weeks</option></select>
-      <button class="btn primary sm" onclick="addSubject()">+ Add</button>
+/* ============================================================
+   MODALS
+   ============================================================ */
+function closeModal(){ MODAL = null; render(); }
+function renderModal(){
+  if(!MODAL) return "";
+  if(MODAL.kind==="subject")  return subjectModal();
+  if(MODAL.kind==="baseline") return baselineModal();
+  if(MODAL.kind==="addclass") return addClassModal();
+  return "";
+}
+function openSubjectModal(id){ MODAL = {kind:"subject", id:id||null}; render(); }
+function subjectModal(){
+  const s = MODAL.id ? STATE.subjects.find(x=>x.id===MODAL.id) : null;
+  const t = s ? s.type : "Theory";
+  return `<div class="modal-back" onclick="if(event.target===this)closeModal()"><div class="modal">
+    <h3>${s?'Edit subject':'Add a subject'}</h3>
+    <div class="modal-sub">${s?'Change the details of this subject.':'Theory subjects automatically get CT slots. Labs get none.'}</div>
+    <div class="field"><label class="field-label">Subject name</label>
+      <input type="text" id="mSubjName" value="${s?escapeHtml(s.name):''}" placeholder="e.g. Signals &amp; Systems"></div>
+    <div class="field-row">
+      <div><label class="field-label">Course code</label><input type="text" id="mSubjCode" value="${s?escapeHtml(s.code||''):''}" placeholder="ECE 2105"></div>
+      <div><label class="field-label">Type</label>
+        <select id="mSubjType" onchange="document.getElementById('mLabWeekWrap').style.display=this.value==='Lab'?'block':'none'">
+          <option ${t==='Theory'?'selected':''}>Theory</option><option ${t==='Lab'?'selected':''}>Lab</option>
+        </select></div>
+      <div><label class="field-label">Credit</label><input type="number" step="0.25" id="mSubjCredit" value="${s?s.credit:3}"></div>
     </div>
-  </div>
-  <div class="card card-pad" style="overflow-x:auto;">
-    ${STATE.subjects.length?`<table style="min-width:900px;"><thead><tr><th>Subject</th><th>Type</th><th>Present</th><th>Absent</th><th>Cancelled</th><th>Held</th><th>%</th><th>Status</th><th>Prediction</th><th></th><th></th><th></th></tr></thead><tbody>${rows}</tbody></table>`:`<div class="empty"><div class="big">▣</div>No subjects yet.</div>`}
-  </div>`;
+    <div class="field" id="mLabWeekWrap" style="display:${t==='Lab'?'block':'none'};">
+      <label class="field-label">For labs under 1.5 credit, which week does it run?</label>
+      <select id="mSubjLabWeek">
+        <option value="even" ${s&&s.labWeek==='even'?'selected':''}>Even weeks</option>
+        <option value="odd" ${s&&s.labWeek==='odd'?'selected':''}>Odd weeks</option>
+      </select>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" onclick="closeModal()">Cancel</button>
+      <button class="btn primary" onclick="saveSubjectModal()">${s?'Save changes':'Add subject'}</button>
+    </div>
+  </div></div>`;
 }
-function toggleManualAttendance(id){ MANUAL_ATT_OPEN = MANUAL_ATT_OPEN===id?null:id; render(); }
-function saveManualAttendance(subjectId){
-  const s = STATE.subjects.find(x=>x.id===subjectId); if(!s) return;
-  s.manualAttendance = {
-    total: parseInt(document.getElementById(`manTotal-${subjectId}`).value)||0,
-    attended: parseInt(document.getElementById(`manAttended-${subjectId}`).value)||0,
-    cancelled: parseInt(document.getElementById(`manCancelled-${subjectId}`).value)||0,
-    upToDate: document.getElementById(`manUpTo-${subjectId}`).value,
-    countingMode: document.getElementById(`manMode-${subjectId}`).value,
-    addToLog: document.getElementById(`manAdd-${subjectId}`).value === "yes"
-  };
-  MANUAL_ATT_OPEN = null; saveState(); render();
-}
-function clearManualAttendance(subjectId){
-  const s = STATE.subjects.find(x=>x.id===subjectId); if(!s) return;
-  s.manualAttendance = null; MANUAL_ATT_OPEN = null; saveState(); render();
-}
-function addSubject(){
-  const name = document.getElementById("newSubjName").value.trim();
-  if(!name) return;
-  const type = document.getElementById("newSubjType").value;
-  const id = uid();
-  STATE.subjects.push({
-    id, name,
-    code: document.getElementById("newSubjCode").value.trim(),
-    type,
-    credit: parseFloat(document.getElementById("newSubjCredit").value)||0,
-    labWeek: document.getElementById("newSubjLabWeek").value,
-    manualAttendance:null, countsTowardStreak:false
-  });
-  if(type === "Theory") seedCtSlots(id);
-  saveState(); render();
+function saveSubjectModal(){
+  const name = document.getElementById("mSubjName").value.trim();
+  if(!name){ alert("Give the subject a name."); return; }
+  const code = document.getElementById("mSubjCode").value.trim();
+  const type = document.getElementById("mSubjType").value;
+  const credit = parseFloat(document.getElementById("mSubjCredit").value)||0;
+  const labWeek = document.getElementById("mSubjLabWeek").value;
+  if(MODAL.id){
+    const s = STATE.subjects.find(x=>x.id===MODAL.id);
+    if(s){
+      const wasTheory = s.type==="Theory";
+      Object.assign(s, {name, code, type, credit, labWeek});
+      if(type==="Theory" && !wasTheory) seedCtSlots(s.id);
+      if(type==="Lab") STATE.ctMarks = STATE.ctMarks.filter(c=>c.subjectId!==s.id);
+    }
+  } else {
+    const id = uid();
+    STATE.subjects.push({id, name, code, type, credit, labWeek, baseline:null, manualAttendance:null, countsTowardStreak:false});
+    if(type==="Theory") seedCtSlots(id);
+  }
+  MODAL = null; saveState(); render();
 }
 function deleteSubject(id){
-  if(!confirm("Remove this subject? Its dated sessions, CT marks and syllabus rows go with it.")) return;
-  STATE.subjects = STATE.subjects.filter(s=>s.id!==id);
+  const s = STATE.subjects.find(x=>x.id===id);
+  const n = sessionsForSubject(id).length;
+  if(!confirm(`Delete "${s?s.name:'this subject'}"?\n\nThis also removes ${n} dated class record(s), its CT marks and syllabus topics. This cannot be undone.`)) return;
+  STATE.subjects = STATE.subjects.filter(x=>x.id!==id);
   STATE.ctMarks = STATE.ctMarks.filter(c=>c.subjectId!==id);
-  STATE.sessions = STATE.sessions.filter(s=>s.subjectId!==id);
+  STATE.sessions = STATE.sessions.filter(x=>x.subjectId!==id);
   STATE.ctSchedule = STATE.ctSchedule.filter(c=>c.subjectId!==id);
   STATE.syllabus = STATE.syllabus.filter(x=>x.subjectId!==id);
+  Object.keys(STATE.routine).forEach(k=>{ STATE.routine[k] = STATE.routine[k].filter(c=>c.subjectId!==id); });
+  if(MODAL) MODAL = null;
+  saveState(); render();
+}
+
+/* ---- till-date baseline ---- */
+function openBaselineModal(id){ MODAL = {kind:"baseline", id}; render(); }
+function baselineModal(){
+  const s = STATE.subjects.find(x=>x.id===MODAL.id); if(!s) return "";
+  const b = s.baseline || {upToDate:todayISO(), held:"", attended:"", cancelled:""};
+  return `<div class="modal-back" onclick="if(event.target===this)closeModal()"><div class="modal">
+    <h3>Attendance till a date — ${escapeHtml(s.name)}</h3>
+    <div class="modal-sub">Enter where this subject stands as of a date. Anything you mark on later dates is added on top, so the two never clash.</div>
+    <div class="field">
+      <label class="field-label">These numbers cover everything up to and including</label>
+      <input type="date" id="bUpTo" value="${b.upToDate||todayISO()}" oninput="updateBaselinePreview()">
+    </div>
+    <div class="field-row">
+      <div><label class="field-label">Classes held</label>
+        <input type="number" min="0" id="bHeld" value="${b.held}" placeholder="0" oninput="updateBaselinePreview()"></div>
+      <div><label class="field-label">You attended</label>
+        <input type="number" min="0" id="bAttended" value="${b.attended}" placeholder="0" oninput="updateBaselinePreview()"></div>
+      <div><label class="field-label">Cancelled <span class="muted">(optional)</span></label>
+        <input type="number" min="0" id="bCancelled" value="${b.cancelled||""}" placeholder="0" oninput="updateBaselinePreview()"></div>
+    </div>
+    <div class="muted" style="font-size:11.5px;margin-top:-4px;">
+      "Classes held" means classes that actually ran — leave cancelled ones out of it. Cancelled is recorded separately and never counts against you.
+    </div>
+    <div class="preview-box" id="bPreview"></div>
+    <div class="modal-foot">
+      ${s.baseline?`<button class="btn danger" onclick="clearBaseline('${s.id}')">Remove till-date</button>`:''}
+      <button class="btn" onclick="closeModal()">Cancel</button>
+      <button class="btn primary" onclick="saveBaseline('${s.id}')">Save</button>
+    </div>
+  </div></div>`;
+}
+function baselinePreviewNumbers(subjectId){
+  const held = parseInt(document.getElementById("bHeld").value)||0;
+  const attended = parseInt(document.getElementById("bAttended").value)||0;
+  const cancelled = parseInt(document.getElementById("bCancelled").value)||0;
+  const upTo = document.getElementById("bUpTo").value || todayISO();
+  const s = STATE.subjects.find(x=>x.id===subjectId);
+  let p=0,a=0;
+  sessionsForSubject(subjectId).forEach(x=>{
+    if(x.date <= upTo) return;
+    if(x.status==="Present") p++; else if(x.status==="Absent") a++;
+  });
+  const effAtt = Math.min(attended, held) + p;
+  const effHeld = held + p + a;
+  return {held, attended, cancelled, upTo, laterP:p, laterA:a, effAtt, effHeld,
+          pct: effHeld ? effAtt/effHeld*100 : null, invalid: attended > held};
+}
+function updateBaselinePreview(){
+  if(!MODAL || MODAL.kind!=="baseline") return;
+  const el = document.getElementById("bPreview"); if(!el) return;
+  const n = baselinePreviewNumbers(MODAL.id);
+  if(n.invalid){
+    el.innerHTML = `<div style="color:var(--danger);font-weight:700;font-size:13px;">Attended (${n.attended}) can't be more than classes held (${n.held}).</div>`;
+    return;
+  }
+  const later = n.laterP + n.laterA;
+  el.innerHTML = `
+    <div>
+      <div class="muted" style="font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;">Resulting attendance</div>
+      <div class="muted" style="font-size:11.5px;margin-top:3px;">
+        ${n.attended}/${n.held} till ${fmtShort(n.upTo)}${later?` + ${n.laterP}/${later} marked after`:''}
+      </div>
+    </div>
+    <div style="text-align:right;">
+      <div class="preview-big" style="color:${n.pct===null?'var(--ink-soft)':(n.pct>=75?'var(--success)':'var(--danger)')};">
+        ${n.pct===null?'—':n.pct.toFixed(2)+'%'}</div>
+      <div class="muted" style="font-size:11px;">${n.effAtt} of ${n.effHeld} held</div>
+    </div>`;
+}
+function saveBaseline(id){
+  const s = STATE.subjects.find(x=>x.id===id); if(!s) return;
+  const n = baselinePreviewNumbers(id);
+  if(n.invalid){ alert("Attended can't be more than classes held."); return; }
+  if(n.held <= 0){ alert("Enter how many classes were held."); return; }
+  s.baseline = {upToDate:n.upTo, held:n.held, attended:n.attended, cancelled:n.cancelled};
+  s.manualAttendance = null;
+  MODAL = null; saveState(); render();
+}
+function clearBaseline(id){
+  const s = STATE.subjects.find(x=>x.id===id); if(!s) return;
+  s.baseline = null; s.manualAttendance = null;
+  MODAL = null; saveState(); render();
+}
+
+/* ---- add a class on a date ---- */
+function openAddClassModal(date){ MODAL = {kind:"addclass", date}; render(); }
+function addClassModal(){
+  const date = MODAL.date;
+  if(!STATE.subjects.length){
+    return `<div class="modal-back" onclick="if(event.target===this)closeModal()"><div class="modal">
+      <h3>No subjects yet</h3><div class="modal-sub">Add a subject first, then you can hold classes for it.</div>
+      <div class="modal-foot"><button class="btn" onclick="closeModal()">Close</button>
+      <button class="btn primary" onclick="openSubjectModal()">+ Add subject</button></div></div></div>`;
+  }
+  return `<div class="modal-back" onclick="if(event.target===this)closeModal()"><div class="modal">
+    <h3>Add a class</h3>
+    <div class="modal-sub">Use this when the routine changed — an extra class, a make-up, or a one-off.</div>
+    <div class="field"><label class="field-label">Date</label><input type="date" id="acDate" value="${date}"></div>
+    <div class="field"><label class="field-label">Subject</label>
+      <select id="acSubject">${STATE.subjects.map(s=>`<option value="${s.id}">${escapeHtml(s.name)}</option>`).join("")}</select></div>
+    <div class="field"><label class="field-label">Time <span class="muted">(optional)</span></label>
+      <input type="text" id="acTime" placeholder="e.g. 10:00-11:00"></div>
+    <div class="field"><label class="field-label">Mark it now <span class="muted">(optional)</span></label>
+      <select id="acStatus"><option value="">Leave unmarked</option>
+        <option value="Present">Present</option><option value="Absent">Absent</option><option value="Cancelled">Cancelled</option></select></div>
+    <div class="modal-foot">
+      <button class="btn" onclick="closeModal()">Cancel</button>
+      <button class="btn primary" onclick="saveAddClass()">Add class</button>
+    </div>
+  </div></div>`;
+}
+function saveAddClass(){
+  const date = document.getElementById("acDate").value || todayISO();
+  const subjectId = document.getElementById("acSubject").value;
+  const time = document.getElementById("acTime").value.trim();
+  const status = document.getElementById("acStatus").value;
+  if(!subjectId) return;
+  addSession(date, subjectId, time, status);
+  MODAL = null; ATT_MARK_DATE = date;
   saveState(); render();
 }
 
@@ -2042,9 +2333,9 @@ function renderReadingPage(){
     <p class="muted">Track books, papers, and course material. Progress updates live.</p>
     <button class="btn primary sm" onclick="addReading()">+ Add Title</button>
   </div>
-  <div class="card card-pad" style="overflow-x:auto;">
+  <div class="card card-pad"><div class="table-wrap">
     ${STATE.reading.length ? `<table><thead><tr><th>Title</th><th>Pages</th><th>Progress</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : `<div class="empty"><div class="big">▥</div>Nothing on your list yet.</div>`}
-  </div>`;
+  </div></div>`;
 }
 function addReading(){
   STATE.reading.push({id:uid(), title:"New title", type:"Book", totalPages:100, pagesRead:0, startDate:todayISO(), targetDate:"", status:"Not Started"});
@@ -2504,91 +2795,162 @@ function renderDashboard(){
   let unfinishedTasks = 0;
   Object.values(STATE.days).forEach(day=> unfinishedTasks += day.tasks.filter(t=>!t.done).length);
 
-  const cards = [
-    {label:"Habits (30d)", value: habitPossible? Math.round(habitDone/habitPossible*100)+"%" : "—", bg:"var(--paper)", color:"var(--accent-red)"},
-    {label:"Prayers (30d)", value: prayerPossible? Math.round(prayerDone/prayerPossible*100)+"%":"—", bg:"var(--success-soft)", color:"var(--success)"},
-    {label:"Tasks Done", value: taskTotal? Math.round(taskDone/taskTotal*100)+"%":"—", bg:"var(--warn-soft)", color:"var(--warn-ink)"},
-    {label:"Spent (30d)", value:"৳"+spent.toLocaleString(), bg:"var(--kpi-purple-bg)", color:"var(--kpi-purple)"},
-    {label:"Reading Avg", value:readingAvg+"%", bg:"var(--paper)", color:"var(--kpi-read)"},
-    {label:"Dev Progress", value:devOverall+"%", bg:"var(--paper)", color:"#5C6BC0"},
-    {label:`CT Avg (Best ${STATE.ctBestN})`, value: ctOverallAvg===null?"—":`${ctOverallAvg.toFixed(1)}/${ctOverallOutOf}`, bg:"var(--paper)", color:"var(--maghrib)"},
-    {label:"Unfinished Tasks", value: String(unfinishedTasks), bg: unfinishedTasks>0 ? "var(--danger-soft)" : "var(--success-soft)", color: unfinishedTasks>0 ? "var(--danger)" : "var(--success)"},
-  ];
-  const kpis = cards.map(c=>`<div class="kpi" style="background:${c.bg};"><div class="label" style="color:${c.color};">${c.label}</div><div class="value" style="color:${c.color};">${c.value}</div></div>`).join("");
   const todayComp = dailyCompletion(todayISO());
   const dl = collectDeadlines();
   const nextCts = upcomingCts(14);
-  const ctBanner = nextCts.length ? `<div style="margin-bottom:16px;">` + nextCts.slice(0,3).map(c=>`
-      <div class="sev ${c.daysLeft<=2?'sev-red':c.daysLeft<=5?'sev-orange':'sev-yellow'}" style="cursor:pointer;" onclick="navigate('syllabus')">
-        <span style="font-size:16px;">📝</span>
-        <div style="flex:1;">
-          <b>${escapeHtml(c.subject.name)} — CT ${c.ctNo} ${ctCountdownLabel(c.daysLeft)}</b>
-          <div class="muted" style="font-size:11.5px;">${fmtDate(c.date)}${c.syllabus?` · ${escapeHtml(c.syllabus)}`:''}${(()=>{const cv=syllabusCoverage(c.subjectId);return cv?` · syllabus ${cv.pct}% covered`:'';})()}</div>
-        </div>
-      </div>`).join("") + `</div>` : "";
+  const overallAtt = overallAttendance();
+  const atRisk = STATE.subjects.filter(x=>{const st=subjectAttendanceStats(x); return st.pct!==null && st.pct<75;});
 
-  // top habits this month
-  const {y,m} = PAGE_MONTH;
-  const monthIsos = monthDaysISO(y,m);
+  const {y:_py, m:_pm} = PAGE_MONTH;
+  const monthIsos = monthDaysISO(_py,_pm);
   const habitRanked = STATE.habitsList.map(h=>{
     let done=0; monthIsos.forEach(iso=>{ if(STATE.days[iso] && STATE.days[iso].habits[h.id]) done++; });
     return {name:h.name, pct: monthIsos.length? Math.round(done/monthIsos.length*100):0};
   }).sort((a,b)=>b.pct-a.pct).slice(0,5);
   const topHabitsHtml = habitRanked.map(h=>`
-    <div class="list-item"><div style="flex:1;">${escapeHtml(h.name)}</div><div class="progress-track" style="width:100px;"><div class="progress-fill" style="width:${h.pct}%;"></div></div><b style="width:40px;text-align:right;">${h.pct}%</b></div>`).join("") || `<div class="empty">No habits tracked yet.</div>`;
+    <div class="brk"><div class="brk-label" style="width:auto;flex:1;">${escapeHtml(h.name)}</div>
+      <div class="brk-bar" style="max-width:96px;"><div class="brk-fill" style="width:${h.pct}%;"></div></div>
+      <div class="brk-val">${h.pct}%</div></div>`).join("") || `<div class="empty">No habits tracked yet.</div>`;
 
-  const attRows = STATE.subjects.map(s=>{
-    const st = subjectAttendanceStats(s);
-    return {name:s.name, pct: st.pct===null?null:Math.round(st.pct)};
-  });
+  const hour = new Date().getHours();
+  const greet = hour < 5 ? "Still up" : hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
+
+  /* ---------- hero ---------- */
+  const hero = `<div class="hero">
+    <svg class="hero-web" viewBox="0 0 200 200" fill="none" stroke="currentColor" stroke-width="1.4">
+      <circle cx="100" cy="100" r="30"/><circle cx="100" cy="100" r="58"/><circle cx="100" cy="100" r="86"/>
+      <path d="M100 10V190M10 100H190M38 38L162 162M162 38L38 162"/>
+    </svg>
+    <h2>${greet}, Mahathir</h2>
+    <p>${fmtDate(todayISO())} · you're at <b>${todayComp.overall}%</b> of today${dl.overdue.length?` · <b>${dl.overdue.length}</b> item(s) overdue`:dl.today.length?` · <b>${dl.today.length}</b> due today`:" · nothing overdue"}</p>
+    <div class="hero-actions">
+      <button class="btn sm" onclick="navigate('day',{date:'${todayISO()}'})">Open today →</button>
+      <button class="btn sm" onclick="ATT_VIEW='mark';navigate('attendance')">Mark attendance</button>
+      <button class="btn sm" onclick="navigate('reminders')">Reminders</button>
+    </div>
+  </div>`;
+
+  /* ---------- headline tiles ---------- */
+  const tiles = `<div class="tiles">
+    ${statTile("Today", todayComp.overall+"%", "◎", todayComp.overall>=70?"c":todayComp.overall>=40?"d":"a", "daily completion")}
+    ${statTile("Attendance", overallAtt===null?"—":overallAtt.toFixed(1)+"%", "▣", overallAtt===null?"b":(overallAtt>=75?"c":"a"), atRisk.length?atRisk.length+" at risk":"all safe")}
+    ${statTile("Prayers 30d", prayerPossible?Math.round(prayerDone/prayerPossible*100)+"%":"—", "☾", "e", "last 30 days")}
+    ${statTile("Habits 30d", habitPossible?Math.round(habitDone/habitPossible*100)+"%":"—", "✓", "b", "last 30 days")}
+    ${statTile("CT avg", ctOverallAvg===null?"<span style=\"font-size:15px;color:var(--ink-soft);\">no marks</span>":ctOverallAvg.toFixed(1)+"/"+ctOverallOutOf, "📝", "d", "best "+STATE.ctBestN)}
+    ${statTile("Spent 30d", "৳"+spent.toLocaleString(), "৳", "e", "last 30 days")}
+    ${statTile("Open tasks", String(unfinishedTasks), "▤", unfinishedTasks?"d":"c", "not finished yet")}
+    ${statTile("Dev progress", devOverall+"%", "⚙", "b", "papers · cse · eee")}
+  </div>`;
+
+  /* ---------- deadline strip ---------- */
+  const dlTiles = `<div class="tiles">
+    ${statTileClick("Overdue", String(dl.overdue.length), "⚠", dl.overdue.length?"a":"c", "reminders")}
+    ${statTileClick("Due today", String(dl.today.length), "⏰", dl.today.length?"d":"c", "reminders")}
+    ${statTileClick("Due tomorrow", String(dl.tomorrow.length), "📆", dl.tomorrow.length?"d":"c", "reminders")}
+    ${statTileClick("This week", String(dl.week.length), "🗓", "b", "reminders")}
+  </div>`;
+
+  /* ---------- right rail ---------- */
+  const ctRail = nextCts.length ? nextCts.slice(0,4).map(c=>{
+    const cv = syllabusCoverage(c.subjectId);
+    return `<div class="rail-row clickable" onclick="navigate('syllabus')">
+      <div class="rail-date" style="${c.daysLeft<=2?'background:var(--tint-a);color:var(--tint-a-ink);':''}">
+        <b>${parseISO(c.date).getDate()}</b><span>${parseISO(c.date).toLocaleDateString('en-GB',{month:'short'})}</span>
+      </div>
+      <div class="rail-main">
+        <div class="rail-title">${escapeHtml(c.subject.name)} · CT ${c.ctNo}</div>
+        <div class="rail-sub">${ctCountdownLabel(c.daysLeft)}${cv?` · syllabus ${cv.pct}%`:''}</div>
+      </div>
+    </div>`;
+  }).join("") : `<div class="muted" style="font-size:12.5px;padding:4px 0 10px;">No CT dates set. <button class="link-btn" onclick="navigate('syllabus')">Add one</button></div>`;
+
+  const todaysClasses = sessionsOn(todayISO());
+  const classRail = todaysClasses.length ? todaysClasses
+    .sort((a,b)=>(a.time||"").localeCompare(b.time||""))
+    .slice(0,5).map(x=>{
+      const subj = STATE.subjects.find(z=>z.id===x.subjectId);
+      const dot = x.status==="Present"?"var(--success)":x.status==="Absent"?"var(--danger)":x.status==="Cancelled"?"var(--ink-soft)":"var(--border)";
+      return `<div class="rail-row clickable" onclick="ATT_VIEW='mark';ATT_MARK_DATE='${todayISO()}';navigate('attendance')">
+        <span class="sev-dot" style="background:${dot};width:10px;height:10px;"></span>
+        <div class="rail-main">
+          <div class="rail-title">${subj?escapeHtml(subj.name):'(removed)'}</div>
+          <div class="rail-sub">${escapeHtml(x.time||'no time')} · ${x.status||'not marked'}</div>
+        </div>
+      </div>`;
+    }).join("")
+    : `<div class="muted" style="font-size:12.5px;padding:4px 0 10px;">Nothing scheduled today. <button class="link-btn" onclick="ATT_VIEW='week';navigate('attendance')">Set up the week</button></div>`;
+
+  const riskRail = atRisk.length ? atRisk.slice(0,4).map(x=>{
+    const st = subjectAttendanceStats(x);
+    return `<div class="rail-row clickable" onclick="navigate('attendance')">
+      <div class="chip-ic" style="width:32px;height:32px;border-radius:9px;background:var(--tint-a);color:var(--tint-a-ink);font-size:13px;">▣</div>
+      <div class="rail-main">
+        <div class="rail-title">${escapeHtml(x.name)}</div>
+        <div class="rail-sub">${st.pct.toFixed(1)}% · attend ${st.pred.needToAttend} in a row</div>
+      </div>
+    </div>`;
+  }).join("") : `<div class="muted" style="font-size:12.5px;padding:4px 0 10px;">Every subject is above 75%.</div>`;
+
+  const rail = `<aside>
+    <div class="card card-pad" style="margin-bottom:16px;">
+      <div class="section-head"><h3>Today's classes</h3>
+        <button class="link-btn" onclick="navigate('attendance')">View all</button></div>
+      ${classRail}
+    </div>
+    <div class="card card-pad" style="margin-bottom:16px;">
+      <div class="section-head"><h3>Upcoming CTs</h3>
+        <button class="link-btn" onclick="navigate('syllabus')">View all</button></div>
+      ${ctRail}
+    </div>
+    <div class="card card-pad">
+      <div class="section-head"><h3>Attendance risk</h3>
+        <button class="link-btn" onclick="navigate('attendance')">View all</button></div>
+      ${riskRail}
+    </div>
+  </aside>`;
+
+  /* ---------- main column ---------- */
+  const main = `<div>
+    <div class="card card-pad" style="margin-bottom:16px;">
+      <div class="hud-ring-wrap">
+        ${speedometerSvg(todayComp.overall, 146, "TODAY")}
+        <div style="flex:1.2;min-width:240px;">
+          <div class="section-head"><h3>Daily completion</h3>
+            <button class="link-btn" onclick="navigate('day',{date:'${todayISO()}'})">Open workspace</button></div>
+          ${todayComp.parts.map(p=>`<div class="brk"><div class="brk-label">${p.key}</div><div class="brk-bar"><div class="brk-fill" style="width:${p.pct}%;"></div></div><div class="brk-val">${p.raw}</div></div>`).join("")}
+        </div>
+      </div>
+    </div>
+    ${dlTiles}
+    <div class="card card-pad" style="margin-bottom:16px;">
+      <div class="section-head"><h3>Habit completion — last 30 days</h3></div>
+      <canvas id="dashTrend" height="150"></canvas>
+    </div>
+    <div class="grid grid-2">
+      <div class="card card-pad">
+        <div class="section-head"><h3>Development progress</h3>
+          <button class="link-btn" onclick="navigate('dev')">Open</button></div>
+        <canvas id="dashDev" height="170"></canvas>
+      </div>
+      <div class="card card-pad">
+        <div class="section-head"><h3>Top habits this month</h3>
+          <button class="link-btn" onclick="navigate('habits')">Open</button></div>
+        ${topHabitsHtml}
+      </div>
+    </div>
+  </div>`;
 
   return `
-  <div class="card card-pad" style="margin-bottom:18px;">
-    <div class="hud-ring-wrap">
-      ${speedometerSvg(todayComp.overall, 146, "TODAY")}
-      <div style="flex:1;min-width:220px;">
-        <div class="section-title" style="margin-bottom:6px;">Today</div>
-        <div class="hud-big">${todayComp.overall}%</div>
-        <div class="hud-sub">${fmtDate(todayISO())}</div>
-        <button class="btn sm primary" style="margin-top:10px;" onclick="navigate('day',{date:'${todayISO()}'})">Open today's workspace →</button>
-      </div>
-      <div style="flex:1.1;min-width:230px;">
-        ${todayComp.parts.map(p=>`<div class="brk"><div class="brk-label">${p.key}</div><div class="brk-bar"><div class="brk-fill" style="width:${p.pct}%;"></div></div><div class="brk-val">${p.raw}</div></div>`).join("")}
-      </div>
-    </div>
-  </div>
-
-  ${ctBanner}
+  ${hero}
+  ${tiles}
   ${streakStrip()}
-  <div class="grid grid-4" style="margin-bottom:18px;">
-    <div class="kpi" style="background:var(--danger-soft);cursor:pointer;" onclick="navigate('reminders')"><div class="label" style="color:var(--danger);">🔴 Overdue</div><div class="value" style="color:var(--danger);">${dl.overdue.length}</div></div>
-    <div class="kpi" style="background:var(--warn-soft);cursor:pointer;" onclick="navigate('reminders')"><div class="label" style="color:var(--warn-ink);">🟠 Due Today</div><div class="value" style="color:var(--warn-ink);">${dl.today.length}</div></div>
-    <div class="kpi" style="background:var(--accent-soft);cursor:pointer;" onclick="navigate('reminders')"><div class="label" style="color:var(--accent);">🟡 Due Tomorrow</div><div class="value" style="color:var(--accent);">${dl.tomorrow.length}</div></div>
-    <div class="kpi" style="background:var(--paper);cursor:pointer;" onclick="navigate('reminders')"><div class="label">📅 This Week</div><div class="value">${dl.week.length}</div></div>
-  </div>
-
-  <div class="grid grid-4" style="margin-bottom:20px;">${kpis}</div>
-  <div class="grid grid-2" style="margin-bottom:16px;">
-    <div class="card card-pad">
-      <div class="section-title">Daily Habit Completion — Last 30 Days</div>
-      <canvas id="dashTrend" height="160"></canvas>
-    </div>
-    <div class="card card-pad">
-      <div class="section-title">Development Progress</div>
-      <canvas id="dashDev" height="160"></canvas>
-    </div>
-  </div>
-  <div class="grid grid-2">
-    <div class="card card-pad">
-      <div class="section-title">🏆 Top Habits This Month</div>
-      ${topHabitsHtml}
-    </div>
-    <div class="card card-pad">
-      <div class="section-title">▣ Attendance Snapshot</div>
-      ${attRows.length ? attRows.map(a=>`<div class="list-item"><div style="flex:1;">${escapeHtml(a.name)}</div>${a.pct===null?'<span class="muted">no data</span>':`<b style="color:${a.pct>=75?'var(--success)':'var(--danger)'};">${a.pct}%</b>`}</div>`).join("") : `<div class="empty">No subjects yet.</div>`}
-    </div>
-  </div>
-  `;
+  <div class="dash-split">
+    ${main}
+    ${rail}
+  </div>`;
+}
+function statTileClick(label, value, icon, tint, page){
+  return statTile(label, value, icon, tint, label).replace('class="tile"', `class="tile clickable" onclick="navigate('${page}')"`);
 }
 function afterRenderDashboard(){
   if(typeof Chart==="undefined") return;
@@ -3429,19 +3791,35 @@ function toggleResearchTouch(projectId, iso){
   p.lastUpdated = todayISO();
   saveState(); render();
 }
+let STREAKS_ALL = false;
 function streakStrip(){
   const items = trackedStreaks();
   if(!items.length) return "";
-  return `<div class="streak-strip">
-    ${items.map(s=>`
-      <div class="streak-chip ${s.todayDone?'on':''}" ${s.toggle?`onclick="${s.toggle}" style="cursor:pointer;"`:''} title="${escapeHtml(s.label)} · best ${s.best}d">
-        <div class="streak-ic">${s.icon}</div>
-        <div style="min-width:0;">
-          <div class="streak-num">${s.current}<span>d</span></div>
-          <div class="streak-lbl">${escapeHtml(s.label)}</div>
-          <div class="streak-sub">${escapeHtml(s.detail)}</div>
-        </div>
-      </div>`).join("")}
+  // Most useful first: live streaks, then things still open today.
+  const ranked = items.slice().sort((a,b)=>
+    (b.current - a.current) || (a.todayDone === b.todayDone ? 0 : a.todayDone ? 1 : -1));
+  const LIMIT = 6;
+  const shown = STREAKS_ALL ? ranked : ranked.slice(0, LIMIT);
+  const hidden = ranked.length - shown.length;
+  const doneToday = items.filter(s=>s.todayDone).length;
+
+  return `<div class="card card-pad" style="margin-bottom:18px;">
+    <div class="section-head">
+      <h3>Streaks <span class="muted" style="font-weight:600;font-size:12px;">· ${doneToday}/${items.length} done today</span></h3>
+      ${ranked.length > LIMIT ? `<button class="link-btn" onclick="STREAKS_ALL=!STREAKS_ALL;render()">${STREAKS_ALL?'Show less':`Show all (${ranked.length})`}</button>` : ''}
+    </div>
+    <div class="streak-strip" style="margin-bottom:0;">
+      ${shown.map(s=>`
+        <div class="streak-chip ${s.todayDone?'on':''}" ${s.toggle?`onclick="${s.toggle}" style="cursor:pointer;"`:''} title="${escapeHtml(s.label)} — current ${s.current}d, best ${s.best}d">
+          <div class="streak-ic">${s.icon}</div>
+          <div style="min-width:0;">
+            <div class="streak-num">${s.current}<span>d</span></div>
+            <div class="streak-lbl">${escapeHtml(s.label)}</div>
+            <div class="streak-sub">${escapeHtml(s.detail)}</div>
+          </div>
+        </div>`).join("")}
+      ${!STREAKS_ALL && hidden>0 ? `<button class="streak-chip" style="justify-content:center;color:var(--ink-soft);cursor:pointer;" onclick="STREAKS_ALL=true;render()">+${hidden} more</button>` : ''}
+    </div>
   </div>`;
 }
 

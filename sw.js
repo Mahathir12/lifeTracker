@@ -1,7 +1,7 @@
 /* Life Tracker service worker — offline-first for the app shell.
    Bump CACHE_VERSION whenever app.js / style.css change so devices
    pick the new build up instead of serving a stale one forever. */
-const CACHE_VERSION = "life-tracker-v5";
+const CACHE_VERSION = "life-tracker-v6";
 const CORE = [
   "./",
   "./index.html",
